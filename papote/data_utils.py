@@ -168,11 +168,19 @@ class ChunkSampler(IterableDataset):
         start_of_file_token,
         transform,
         to_input_and_target=NextTokenObjective(),
+        *,
+        rank=0,
+        world_size=1,
     ):
+        if world_size < 1 or not 0 <= rank < world_size:
+            raise ValueError("Expected world_size >= 1 and 0 <= rank < world_size")
         self.num_tokens = num_tokens
         self.start_of_file_token = start_of_file_token
         self.transform = transform
         self.to_input_and_target = to_input_and_target
+        # Store these in the parent process; spawned workers have no process group.
+        self.rank = rank
+        self.world_size = world_size
 
         # load list of files to ignore from directory/ignore.txt
         ignore_path = os.path.join(directory, "ignore.txt")
@@ -191,6 +199,7 @@ class ChunkSampler(IterableDataset):
                     print("ignoring", fpath)
                     continue
                 self.files.append(fpath)
+        self.files.sort()
 
         print("found", len(self.files), "files")
 
@@ -202,7 +211,10 @@ class ChunkSampler(IterableDataset):
 
         worker = torch.utils.data.get_worker_info()
         progress = tqdm.tqdm if worker is None or worker.id == 0 else (lambda x: x)
-        for file in progress(self.files):
+        files = self.files[self.rank :: self.world_size]
+        if worker is not None:
+            files = files[worker.id :: worker.num_workers]
+        for file in progress(files):
             with open(file, "r", errors="ignore") as f:
                 content = self.start_of_file_token + f.read()
             tokens = self.transform(content)
@@ -217,6 +229,39 @@ class ChunkSampler(IterableDataset):
 
         for out in reservoir.samples:
             yield out
+
+
+class SynchronizedDataLoader(torch.utils.data.DataLoader):
+    """End a distributed epoch when the first rank runs out of batches.
+
+    File shards can contain different numbers of chunks. Dropping the remaining
+    batches on longer ranks keeps DDP forward/backward and evaluation in sync.
+    """
+
+    def __iter__(self):
+        batches = super().__iter__()
+        dist = torch.distributed
+        if (
+            not dist.is_available()
+            or not dist.is_initialized()
+            or dist.get_world_size() == 1
+        ):
+            yield from batches
+            return
+
+        device = (
+            torch.device("cuda", torch.cuda.current_device())
+            if dist.get_backend() == "nccl"
+            else torch.device("cpu")
+        )
+        exhausted = object()
+        while True:
+            batch = next(batches, exhausted)
+            has_batch = torch.tensor(batch is not exhausted, device=device)
+            dist.all_reduce(has_batch, op=dist.ReduceOp.MIN)
+            if not has_batch.item():
+                return
+            yield batch
 
 
 class Tagger:

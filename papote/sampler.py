@@ -74,13 +74,17 @@ class TopP:
         self.p = p
 
     def __call__(self, logits, idx, prompt):
-        probs = F.softmax(logits, dim=-1)
+        sorted_indices = torch.argsort(logits, descending=True)
+        probs = F.softmax(logits[sorted_indices], dim=-1)
         cumulative_probs = torch.cumsum(probs, dim=-1)
-        # Keep at least one token
-        cumulative_probs[0] = 0
         mask = cumulative_probs < self.p
-        logits = logits[mask]
-        return logits, idx[mask]
+        # Include the token that reaches the threshold, and keep at least one.
+        mask[1:] = mask[:-1].clone()
+        mask[0] = True
+        if self.p >= 1:
+            mask[:] = True
+        selected = sorted_indices[mask]
+        return logits[selected], idx[selected]
 
 
 class MinP:
@@ -104,16 +108,17 @@ class Typical:
         if self.p is None:
             return logits, idx
         normalized = F.log_softmax(logits, dim=-1)
-        entropy = -torch.sum(normalized.exp() * normalized, dim=-1)
+        entropy = torch.special.entr(normalized.exp()).sum(dim=-1)
         shifted = torch.abs(-normalized - entropy)
         typical_sorted = torch.argsort(shifted, dim=-1)
-        idx = idx[typical_sorted]
-        typical_probs = F.softmax(logits[idx], dim=-1).cumsum(dim=-1)
-
-        typical_probs[0] = 0
-        typical_sorted = typical_sorted[typical_probs < self.p]
-        logits = logits[typical_sorted]
-        return logits, idx[typical_sorted]
+        typical_probs = normalized.exp()[typical_sorted].cumsum(dim=-1)
+        mask = typical_probs < self.p
+        mask[1:] = mask[:-1].clone()
+        mask[0] = True
+        if self.p >= 1:
+            mask[:] = True
+        selected = typical_sorted[mask]
+        return logits[selected], idx[selected]
 
 
 class StopTooLong:

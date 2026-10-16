@@ -191,6 +191,8 @@ def train(
         "<|SOH|>",
         exp.transforms(),
         to_input_and_target=exp.objective(),
+        rank=rank,
+        world_size=world_size,
     )
 
     test_sampler = data.ChunkSampler(
@@ -206,7 +208,7 @@ def train(
         test_sampler.files = sampler.files[:10]
         sampler.files = sampler.files[10:]
 
-    train_loader = DataLoader(
+    train_loader = data.SynchronizedDataLoader(
         sampler,
         LOCAL_BS,
         num_workers=4,
