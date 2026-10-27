@@ -48,3 +48,7 @@ this environment using `uv run`, for example:
 uv run pytest                 # run the test suite
 uv run python papote/chat.py  # start the chat interface
 ```
+
+Logged training and validation `loss` is unweighted cross-entropy in bits per byte,
+summed over non-padding targets and divided by their source byte count. Special
+tokens add no bytes. Perplexity is per byte (`2 ** loss`).

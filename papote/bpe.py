@@ -36,6 +36,22 @@ class BPE:
             tokens = [self.tokenizer.decode([i]) for i in ids]
             return separator.join(tokens)
 
+    def token_byte_lengths(self):
+        """Return source byte counts by token ID, with zero for special tokens."""
+        vocab = self.vocab
+        added_tokens = self.tokenizer.get_added_tokens_decoder()
+        lengths = [0] * len(vocab)
+        for token, token_id in vocab.items():
+            if token_id in added_tokens:
+                added = added_tokens[token_id]
+                lengths[token_id] = (
+                    0 if added.special else len(added.content.encode("utf-8"))
+                )
+            else:
+                # ByteLevel represents each source byte as one Unicode character.
+                lengths[token_id] = len(token)
+        return lengths
+
     def state_dict(self):
         import tempfile
         import json

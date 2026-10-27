@@ -1,4 +1,5 @@
 import html
+import math
 import torch
 import torch.nn.functional as F
 import random
@@ -161,6 +162,7 @@ def train(
     exp_cls = EXPERIMENTS[experiment]
     exp = exp_cls(bpe, CTX)
     bpe = exp.bpe
+    token_bytes = torch.tensor(bpe.token_byte_lengths(), device=device)
 
     basem = make_transformer(model_size, len(bpe.vocab), CTX).to(device)
 
@@ -270,16 +272,16 @@ def train(
         loss_mean = (loss * mask).sum() / mask.sum()
         (loss_mean / ACCUMULATION).backward()
         with torch.no_grad():
-            loss_per_char = torch.mean(
-                loss.sum(dim=1).cpu()
-                / torch.tensor([len(bpe.decode_text(xx)) for xx in x.cpu().tolist()])
+            loss_per_byte = (
+                (token_loss * mask).sum()
+                / (token_bytes[y] * mask).sum().clamp_min(1)
             )
             metrics_dict = {
                 "loss_at_pos": LogCtxLoss((loss * mask).sum(0) / mask.sum(0)),
                 "loss_per_sentence": (loss * mask).sum(dim=1) / mask.sum(dim=1),
                 "pos_weight": LogCtxLoss(loss_fn.weight),
-                "loss": loss_mean.item(),
-                "ppl": metrics.perplexity(loss_per_char).item(),
+                "loss": loss_per_byte.item() / math.log(2),
+                "ppl": metrics.perplexity(loss_per_byte).item(),
             }
             metrics_dict.update(exp.metrics(x, y, loss.detach()))
             return metrics_dict
@@ -298,7 +300,7 @@ def train(
         state = {"metrics": {}}
         test_loss = 0
         topk = tcb.TopkAccAvg(15, False, "running")
-        num_samples = 0
+        num_bytes = 0
         topk.on_epoch_start(state)
         for x, y in test_loader:
             xgpu = x.to(device)
@@ -314,30 +316,21 @@ def train(
                 )
                 * mask
             )
-            loss = torch.mean(
-                loss.sum(dim=1)
-                / torch.tensor(
-                    [len(bpe.decode_text(xx)) for xx in x.cpu().tolist()]
-                ).to(device)
-            )
-
-            # get loss per char to account for different tokenizations
-            loss *= x.shape[0]
             state["pred"] = preds.transpose(1, 2)
             state["batch"] = (xgpu, ygpu)
             topk.on_batch_end(state)
+            test_loss += loss.sum().item()
+            num_bytes += (token_bytes[ygpu] * mask).sum().item()
             del xgpu
             del ygpu
-            test_loss += loss
-            num_samples += x.shape[0]
-        test_loss /= num_samples
+        test_loss = torch.tensor(test_loss / max(num_bytes, 1))
         topk.on_epoch_end(state)
 
         basem.train()
         torch.cuda.empty_cache()
         return {
             "outs": "<hr/>".join(outs).replace("\n", "<br/>"),
-            "loss": test_loss,
+            "loss": test_loss.item() / math.log(2),
             "ppl": metrics.perplexity(test_loss).item(),
             **state["metrics"],
         }
