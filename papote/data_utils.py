@@ -140,13 +140,13 @@ class NextTokenObjective:
 
 
 class ReservoirSampler:
+    """A bounded shuffle buffer that replaces a random stored sample."""
+
     def __init__(self, k):
         self.k = k
         self.samples = []
-        self.n = 0
 
     def add(self, x):
-        self.n += 1
         if len(self.samples) < self.k:
             self.samples.append(x)
 
@@ -154,7 +154,7 @@ class ReservoirSampler:
         return len(self.samples) == self.k
 
     def sample(self, *, replacement):
-        i = random.randint(0, self.n - 1)
+        i = random.randint(0, len(self.samples) - 1)
         out = self.samples[i]
         self.samples[i] = replacement
         return out
@@ -214,6 +214,8 @@ class ChunkSampler(IterableDataset):
         files = self.files[self.rank :: self.world_size]
         if worker is not None:
             files = files[worker.id :: worker.num_workers]
+        # Shuffle only after sharding so workers and ranks keep disjoint files.
+        random.shuffle(files)
         for file in progress(files):
             with open(file, "r", errors="ignore") as f:
                 content = self.start_of_file_token + f.read()
@@ -227,6 +229,7 @@ class ChunkSampler(IterableDataset):
                 else:
                     yield reservoir.sample(replacement=out)
 
+        random.shuffle(reservoir.samples)
         for out in reservoir.samples:
             yield out
 
