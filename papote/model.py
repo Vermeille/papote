@@ -4,7 +4,30 @@ import torch.nn as nn
 import torchelie.utils as tu
 import torchelie.nn as tnn
 import torch.nn.functional as F
-from torchelie.nn import MultiVQ2, ChannelNorm
+from torchelie.nn import ChannelNorm
+
+
+def fan_in_init(module, variance_scale=1.0):
+    """Initialize weights uniformly with variance ``variance_scale / fan_in``."""
+    fan_in = module.weight[0].numel()
+    bound = math.sqrt(3 * variance_scale / fan_in)
+    nn.init.uniform_(module.weight, -bound, bound)
+    if getattr(module, "bias", None) is not None:
+        nn.init.zeros_(module.bias)
+    return module
+
+
+class Canon(nn.Conv1d):
+    def __init__(self, dim, kernel_size=5):
+        super().__init__(dim, dim, kernel_size, groups=dim, bias=False)
+        self.kernel_size = kernel_size
+        with torch.no_grad():
+            self.weight.zero_()
+            self.weight[:, :, -1] = 1
+
+    def forward(self, x):
+        x = F.pad(x.transpose(1, 2), (self.kernel_size - 1, 0))
+        return super().forward(x).transpose(1, 2)
 
 
 class SquaredReLU(nn.Module):
@@ -141,82 +164,10 @@ class Rotary(torch.nn.Module):
         )
 
 
-class RotarySingle(torch.nn.Module):
-    _cache = {}
-
-    def __init__(self, dim, base=10000):
-        super().__init__()
-        self.dim = dim
-        self.base = base
-        inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2).float() / dim))
-        self.register_buffer("inv_freq", inv_freq)
-
-    def _cache_key(self, device):
-        return (self.dim, self.base, device)
-
-    def forward(self, q, positions=None, seq_dim=-2):
-        seq_len = q.shape[seq_dim]
-        device = q.device
-        key = self._cache_key(device)
-        cos_cached, sin_cached, cached_len = self._cache.get(key, (None, None, 0))
-        needed_len = seq_len if positions is None else int(positions.max()) + 1
-        if cached_len < needed_len or cos_cached is None:
-            t = torch.arange(needed_len, device=device).type_as(self.inv_freq)
-            freqs = torch.einsum("i,j->ij", t, self.inv_freq)
-            emb = torch.cat((freqs, freqs), dim=-1).to(device)
-            cos_cached = emb.cos()
-            sin_cached = emb.sin()
-            cached_len = needed_len
-            self._cache[key] = (cos_cached, sin_cached, cached_len)
-        if positions is None:
-            cos, sin = cos_cached[:seq_len], sin_cached[:seq_len]
-            ndim = q.ndim
-            seq_dim = seq_dim % ndim
-            if seq_dim != ndim - 2:
-                shape = [1] * ndim
-                shape[seq_dim] = seq_len
-                shape[-1] = cos.shape[-1]
-                cos = cos.reshape(shape)
-                sin = sin.reshape(shape)
-        else:
-            cos = cos_cached.index_select(0, positions.reshape(-1)).view(
-                positions.shape + (cos_cached.shape[-1],)
-            )
-            sin = sin_cached.index_select(0, positions.reshape(-1)).view(
-                positions.shape + (sin_cached.shape[-1],)
-            )
-            ndim = q.ndim
-            seq_dim = seq_dim % ndim
-            shape = [1] * ndim
-            shape[0] = cos.shape[0]
-            shape[seq_dim] = cos.shape[1]
-            shape[-1] = cos.shape[-1]
-            cos = cos.reshape(shape)
-            sin = sin.reshape(shape)
-
-        return self.apply_rotary_pos_emb(q, cos, sin)
-
-    # rotary pos emb helpers:
-
-    def rotate_half(self, x: torch.Tensor) -> torch.Tensor:
-        x1, x2 = x[..., : x.shape[-1] // 2], x[..., x.shape[-1] // 2 :]
-        return torch.cat(
-            (-x2, x1), dim=x1.ndim - 1
-        )  # dim=-1 triggers a bug in torch < 1.8.0
-
-    def apply_rotary_pos_emb(
-        self, q: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
-    ) -> torch.Tensor:
-        return (q * cos) + (self.rotate_half(q) * sin)
-
-
 class NoRotary(nn.Module):
-    """Placeholder module when rotary embeddings are disabled."""
+    """Pass attention tensors through when rotary embeddings are disabled."""
 
-    def forward(self, q, k=None, v=None, positions=None):
-        if k is None or v is None:
-            # only q provided, no kv cache
-            return q
+    def forward(self, q, k, v, positions=None):
         return q, k, v
 
 
@@ -245,12 +196,9 @@ class SelfAttention(nn.Module):
         super().__init__()
         self.num_heads = num_heads
         self.head_size = head_size
-        self.qkv = tu.normal_init(
-            nn.Linear(hidden_size, head_size * num_heads * 4, bias=False),
-            math.sqrt(2 / (5 * hidden_size)),
-        )
+        self.qkv = fan_in_init(nn.Linear(hidden_size, head_size * num_heads * 4))
         self.fc = tu.constant_init(
-            nn.Linear(head_size * num_heads, hidden_size, bias=False), 0.0
+            nn.Linear(head_size * num_heads, hidden_size, bias=False), 0
         )
         self.rotary = Rotary(head_size) if rotary else NoRotary()
 
@@ -335,18 +283,23 @@ class SwiGLU(nn.Module):
 class TransformerBlock(nn.Module):
     def __init__(self, hidden_size, num_heads, head_size, rotary=True):
         super().__init__()
-        self.layer_norm1 = nn.RMSNorm(hidden_size, elementwise_affine=False)
+        self.layer_norm1 = nn.RMSNorm(hidden_size, elementwise_affine=True)
         self.sa = SelfAttention(hidden_size, num_heads, head_size, rotary=rotary)
-        self.layer_norm2 = nn.RMSNorm(hidden_size, elementwise_affine=False)
+        self.canon_a = Canon(hidden_size, 4)
+        self.layer_norm2 = nn.RMSNorm(hidden_size, elementwise_affine=True)
+        self.canon_c = Canon(hidden_size, 4)
         self.feed_forward = nn.Sequential(
-            tu.kaiming(nn.Linear(hidden_size, 4 * hidden_size, bias=False)),
-            GEGLU(),
-            tu.xavier(nn.Linear(2 * hidden_size, hidden_size, bias=False)),
+            fan_in_init(nn.Linear(hidden_size, 8 * hidden_size)),
+            SwiGLU(),
+            tu.constant_init(nn.Linear(4 * hidden_size, hidden_size, bias=False), 0),
         )
 
     def forward(self, x, kv_cache=None, positions=None):
-        x = self.sa(self.layer_norm1(x), kv_cache, positions=positions) + x
-        x = self.feed_forward(self.layer_norm2(x)).add_(x)
+        x = (
+            self.sa(self.canon_a(self.layer_norm1(x)), kv_cache, positions=positions)
+            + x
+        )
+        x = self.feed_forward(self.canon_c(self.layer_norm2(x))) + x
         return x
 
 
@@ -355,16 +308,16 @@ class TokenDict(nn.Module):
         super().__init__()
         self.num_tokens = num_tokens
         self.hidden_size = hidden_size
-        self.token_embedding = nn.Embedding(num_tokens, hidden_size)
-        self.unembed = nn.Linear(hidden_size, num_tokens, bias=False)
-
-        with torch.no_grad():
-            nn.init.normal_(self.token_embedding.weight, 0, 0.02)
+        self.token_embedding = fan_in_init(
+            nn.Embedding(num_tokens, hidden_size),
+        )
+        self.unembed = nn.Linear(hidden_size, num_tokens, bias=True)
 
         if tied_embedding:
             self.unembed.weight = self.token_embedding.weight
         else:
-            nn.init.normal_(self.unembed.weight, 0, 2 / math.sqrt(hidden_size) / 10)
+            # Keep the predictor live while starting with modest logit variance.
+            tu.xavier(self.unembed)
 
     def forward(self, input_ids, latents, embed=True):
         if embed:
@@ -383,54 +336,6 @@ class Pad(nn.Module):
         return F.pad(x, self.pad, value=self.value)
 
 
-class PatchEmbedding(TokenDict):
-    def __init__(self, hidden_size, patch_size):
-        letter_emb = hidden_size
-        super().__init__(256, letter_emb)
-        self.patch_size = patch_size
-        self.proj = nn.Conv1d(
-            letter_emb, hidden_size, patch_size, stride=patch_size, bias=False
-        )
-
-        self.unproj = nn.Sequential(
-            ChannelNorm(),
-            Pad((patch_size - 1, 0)),
-            tu.kaiming(nn.Conv1d(hidden_size, hidden_size * 4, patch_size, bias=False)),
-            nn.GELU(),
-            Pad((patch_size - 1, 0)),
-            tu.kaiming(nn.Conv1d(hidden_size * 4, letter_emb, patch_size, bias=False)),
-        )
-
-    def forward(self, input_ids, latents, embed=True):
-        ps = self.patch_size
-        if embed:
-            x = TokenDict.forward(
-                self,
-                F.pad(
-                    input_ids[:, : input_ids.shape[1] - (input_ids.shape[1] % 4)],
-                    (ps, 0),
-                ),
-                latents=None,
-                embed=True,
-            )
-            x = x.permute(0, 2, 1)
-            x = self.proj(x)
-            x = x.permute(0, 2, 1)
-            return x
-        else:
-            x = latents.permute(0, 2, 1)
-            x = F.interpolate(x, scale_factor=self.patch_size, mode="linear")
-            x = x[:, :, : input_ids.shape[1]]
-            # x = torch.cat([ x, TokenDict.forward(self, input_ids, embed=True).permute( 0, 2, 1) ], dim=1)
-            x = x + TokenDict.forward(
-                self, input_ids, latents=None, embed=True
-            ).permute(0, 2, 1)
-            # x = x + self.unembed.weight[input_ids].permute(0, 2, 1)
-            x = self.unproj(x) + x
-            x = x.permute(0, 2, 1)
-            return TokenDict.forward(self, latents=x, input_ids=None, embed=False)
-
-
 class Transformer(nn.Module):
     def __init__(
         self,
@@ -441,15 +346,12 @@ class Transformer(nn.Module):
         head_size,
         context_size,
         rotary: bool = True,
-        rotary_single: bool = False,
     ):
         super().__init__()
         self.register_buffer("context_size", torch.tensor(context_size))
         self.register_buffer("rotary_flag", torch.tensor(rotary))
-        self.register_buffer("rotary_single_flag", torch.tensor(rotary_single))
-        self.token_embedding = TokenDict(num_tokens, hidden_size)
-        self.layer_norm_in = nn.RMSNorm(hidden_size, elementwise_affine=False)
-        self.rotary = RotarySingle(hidden_size) if rotary_single else NoRotary()
+        self.token_embedding = TokenDict(num_tokens, hidden_size, tied_embedding=False)
+        self.layer_norm_in = nn.RMSNorm(hidden_size, elementwise_affine=True)
 
         self.transformer_blocks = nn.ModuleList(
             [
@@ -457,13 +359,6 @@ class Transformer(nn.Module):
                 for _ in range(num_layers)
             ]
         )
-
-        # self.check_params()
-        for m in self.modules():
-            if isinstance(m, nn.LayerNorm):
-                m.bias.data.zero_()
-                m.weight.data.fill_(1.0)
-                m.eps = 1e-6
 
     def check_params(self):
         from collections import Counter
@@ -515,9 +410,8 @@ class Transformer(nn.Module):
             offset = kv_cache[0][0].shape[2] if kv_cache is not None else 0
         # print(offset, len(kv_cache), kv_cache[0][0].shape if kv_cache else None, kv_cache[0][1].shape if kv_cache else None)
         outputs = self.token_embedding(input_ids, latents=None, embed=True)
+        outputs = self.layer_norm_in(outputs)
         # pos = self.positional_embedding[:, offset:outputs.size(1) + offset]
-        outputs = self.layer_norm_in(outputs)  # + self.pos_norm(pos)
-        outputs = self.rotary(outputs, positions=positions)
 
         def do(f, *args, **kwargs):
             return f(*args, **kwargs)
@@ -530,14 +424,23 @@ class Transformer(nn.Module):
                 kv_cache[i] if kv_cache else None,
                 positions=positions,
             )
-
         if output_ids is not None and loss_fn is F.cross_entropy:
             linear_ce = getattr(F, "linear_cross_entropy", None)
             if linear_ce is not None:
+                weight = self.token_embedding.unembed.weight
+                bias = self.token_embedding.unembed.bias
+                device_type = outputs.device.type
+                # The chunked loss uses out= matmuls, which bypass autocast.
+                dtype = (
+                    torch.get_autocast_dtype(device_type)
+                    if torch.is_autocast_enabled(device_type)
+                    else weight.dtype
+                )
                 return linear_ce(
-                    outputs.flatten(0, -2),
-                    self.token_embedding.unembed.weight,
+                    outputs.flatten(0, -2).to(dtype),
+                    weight.to(dtype),
                     output_ids.flatten(),
+                    linear_bias=bias.to(dtype) if bias is not None else None,
                     reduction="none",
                     options=torch.nn.LinearCrossEntropyOptions(),
                 ).view_as(output_ids)
@@ -596,13 +499,11 @@ def transformer_from_checkpoint(checkpoint):
     vocab_size = state[token_emb_key].shape[0]
     context_len = int(state.get("context_size", torch.tensor(512)))
     rotary = bool(state.get("rotary_flag", torch.tensor(True)).item())
-    rotary_single = bool(state.get("rotary_single_flag", torch.tensor(True)).item())
     return make_transformer(
         checkpoint["model_type"],
         vocab_size,
         context_len,
         rotary=rotary,
-        rotary_single=rotary_single,
     )
 
 
