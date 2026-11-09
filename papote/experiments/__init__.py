@@ -28,7 +28,7 @@ class Experiment:
     """Base experiment for training.
 
     By default this corresponds to vanilla next-token prediction. Subclasses can
-    customize the tokenizer, data transforms, objectives and additional metrics.
+    customize the tokenizer, data transforms, objectives, loss weighting and metrics.
     """
 
     def __init__(self, bpe, ctx):
@@ -68,9 +68,21 @@ class Experiment:
         """Return the mask to use when computing the loss."""
         return y.ne(self.bpe.token_to_id("<|NUL|>"))
 
+    def loss_weighting(self):
+        """Return an optional module for weighting precomputed token losses."""
+        return None
+
     def metrics(self, x, y, loss):
         """Return additional metrics to log during training."""
         return {}
+
+
+@EXPERIMENTS.register("weighted-loss")
+class PositionWeightedExperiment(Experiment):
+    """Next-token prediction with adaptive positional loss weighting."""
+
+    def loss_weighting(self):
+        return data.SeqWeightedLoss(0.99)
 
 
 @EXPERIMENTS.register("randomcase")
