@@ -63,12 +63,13 @@ class BestAndWorst:
 
 
 class NumTokens:
-    def __init__(self):
+    def __init__(self, pad_token):
+        self.pad_token = pad_token
         self.num_tokens = 0
 
     @torch.no_grad()
     def on_batch_end(self, state):
-        self.num_tokens += state["batch"][0].numel()
+        self.num_tokens += state["batch"][0].ne(self.pad_token).sum().item()
         state["metrics"]["num_tokens"] = self.num_tokens
 
 
@@ -105,13 +106,11 @@ class LogCtxLoss:
     def __init__(self, loss):
         self.loss = loss
 
-    def to_visdom(self, vis, name):
-        vis.line(
-            X=list(range(len(self.loss))),
-            Y=self.loss,
-            win=name,
-            name=name,
-            opts=dict(title=name),
+    def to_trackio(self):
+        values = torch.as_tensor(self.loss).detach().cpu().tolist()
+        return trackio.Table(
+            columns=["position", "value"],
+            data=[[position, value] for position, value in enumerate(values)],
         )
 
     def __pickle__(self):
@@ -256,7 +255,7 @@ def train(
         betas=(0.95, 0.95),
     )  # transformer++ betas
 
-    loss_fn = data.SeqWeightedLoss(0.99, loss_fn=F.cross_entropy)
+    loss_fn = exp.loss_weighting()
 
     def train_fun(batch):
         x, y = exp.prepare_batch(batch)
@@ -269,8 +268,10 @@ def train(
         with cast:
             token_loss = m(exp.model_inputs(x), output_ids=y).float()
         mask = exp.loss_mask(x, y)
-        loss = loss_fn.from_loss(token_loss, mask)
-        loss_mean = (loss * mask).sum() / mask.sum()
+        loss = (
+            loss_fn.from_loss(token_loss, mask) if loss_fn is not None else token_loss
+        )
+        loss_mean = (loss * mask).sum() / mask.sum().clamp_min(1)
         (loss_mean / ACCUMULATION).backward()
         with torch.no_grad():
             loss_per_byte = (
@@ -278,12 +279,16 @@ def train(
                 / (token_bytes[y] * mask).sum().clamp_min(1)
             )
             metrics_dict = {
-                "loss_at_pos": LogCtxLoss((loss * mask).sum(0) / mask.sum(0)),
-                "loss_per_sentence": (loss * mask).sum(dim=1) / mask.sum(dim=1),
-                "pos_weight": LogCtxLoss(loss_fn.weight),
+                "loss_at_pos": LogCtxLoss(
+                    (loss * mask).sum(0) / mask.sum(0).clamp_min(1)
+                ),
+                "loss_per_sentence": (loss * mask).sum(dim=1)
+                / mask.sum(dim=1).clamp_min(1),
                 "loss": loss_per_byte.item() / math.log(2),
                 "ppl": metrics.perplexity(loss_per_byte).item(),
             }
+            if loss_fn is not None:
+                metrics_dict["pos_weight"] = LogCtxLoss(loss_fn.weight)
             metrics_dict.update(exp.metrics(x, y, loss.detach()))
             return metrics_dict
 
@@ -352,7 +357,7 @@ def train(
         tcb.Optimizer(
             optimizer,
             log_lr=True,
-            clip_grad_norm=0.5,
+            # clip_grad_norm=0.5,
             accumulation=ACCUMULATION,
             grad_multiplier=ACCUMULATION,
         ),
@@ -360,13 +365,13 @@ def train(
     if torch.cuda.is_available():
         callbacks.extend(
             [
-                NumTokens(),
+                NumTokens(bpe.token_to_id("<|NUL|>")),
                 tcb.Log("loss", "loss"),
                 tcb.Log("ppl", "ppl"),
-                tcb.Log("loss_at_pos", "loss_at_pos"),
-                tcb.Log("pos_weight", "pos_weight"),
+                # tcb.Log("loss_at_pos", "loss_at_pos"),
+                # tcb.Log("pos_weight", "pos_weight"),
                 tcb.Log("num_tokens", "num_tokens"),
-                BestAndWorst(bpe),
+                # BestAndWorst(bpe),
             ]
         )
         callbacks.insert(
@@ -375,7 +380,7 @@ def train(
                 tch.lr_scheduler.CosineDecay(
                     optimizer,
                     num_iters,
-                    warmup_ratio=0.05 if pretrained is None else 0.0,
+                    warmup_ratio=0.01 if pretrained is None else 0.0,
                 ),
                 metric=None,
                 step_each_batch=True,
