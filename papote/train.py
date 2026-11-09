@@ -4,6 +4,7 @@ import torch
 import torch.nn.functional as F
 import random
 import torchelie as tch
+import trackio
 from torch.optim import AdamW
 from torch.utils.data import DataLoader
 from torch.nn.parallel import DistributedDataParallel as DDP
@@ -343,8 +344,7 @@ def train(
         log_every=10,
         test_every=500,
         checkpoint=f"model_{model_size}" if rank == 0 else None,
-        visdom_env=f'mylm-{experiment}_{model_size}-lr={lr}'
-        f'{"-finetune" if pretrained is not None else ""}'
+        trackio_project=f"mylm-{experiment}"
         if rank == 0 and torch.cuda.is_available()
         else None,
     )
@@ -391,11 +391,17 @@ def train(
                 tcb.Log("topk15_acc", "topk15_acc"),
             ]
         )
-    recipe.register("loss_fn", loss_fn)
+    if loss_fn is not None:
+        recipe.register("loss_fn", loss_fn)
+    recipe.register("experiment", experiment)
     recipe.register("model_type", model_size)
-    # recipe.register('bpe', bpe)
-    recipe.to(device)
-    recipe.run(max_steps)
+    recipe.register("bpe", bpe)
+    try:
+        recipe.to(device)
+        recipe.run(max_steps)
+    finally:
+        if recipe.trackio_run is not None:
+            trackio.finish()
 
 
 if __name__ == "__main__":
