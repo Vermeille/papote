@@ -1,16 +1,81 @@
 from collections import Counter
 from datetime import timedelta
 from pathlib import Path
+import random
 
 import pytest
 import torch
 from torch.utils.data import DataLoader
 
+import papote.data_utils as data_utils
 from papote.data_utils import ChunkSampler, SynchronizedDataLoader
 
 
 def parse_tokens(text):
     return [int(token) for token in text.split()]
+
+
+@pytest.mark.parametrize("num_chunks", [0, 10, 1000, 1001, 2500])
+def test_chunk_sampler_shuffles_each_epoch_and_preserves_chunks(
+    tmp_path, monkeypatch, num_chunks
+):
+    tokens = list(range(2 * num_chunks))
+    (tmp_path / "tokens.txt").write_text(" ".join(map(str, tokens)))
+    dataset = ChunkSampler(tmp_path, 2, "", parse_tokens)
+    monkeypatch.setattr(data_utils, "random", random.Random(0))
+
+    first = [(x.item(), y.item()) for x, y in dataset]
+    second = [(x.item(), y.item()) for x, y in dataset]
+    expected = list(zip(tokens[::2], tokens[1::2]))
+    assert sorted(first) == expected
+    assert sorted(second) == expected
+    if num_chunks > 1:
+        assert first != expected
+        assert first != second
+
+
+def test_chunk_sampler_shuffles_tail_after_streaming(tmp_path, monkeypatch):
+    tokens = list(range(2 * 1001))
+    (tmp_path / "tokens.txt").write_text(" ".join(map(str, tokens)))
+    dataset = ChunkSampler(tmp_path, 2, "", parse_tokens)
+    rng = random.Random(0)
+    monkeypatch.setattr(rng, "randint", lambda low, high: high)
+    monkeypatch.setattr(data_utils, "random", rng)
+
+    samples = [(x.item(), y.item()) for x, y in dataset]
+    expected = list(zip(tokens[::2], tokens[1::2]))
+    assert samples[0] == expected[999]
+    assert sorted(samples) == expected
+    assert samples[1:] != expected[:999] + [expected[1000]]
+
+
+def test_chunk_sampler_reshuffles_files_without_changing_shards(tmp_path, monkeypatch):
+    for file_id in range(12):
+        (tmp_path / f"{file_id:02}.txt").write_text(f"{file_id} {file_id}")
+
+    visited = []
+
+    def track_file(text):
+        tokens = parse_tokens(text)
+        visited.append(tokens[0])
+        return tokens
+
+    dataset = ChunkSampler(tmp_path, 2, "", track_file, rank=1, world_size=2)
+    original_files = dataset.files.copy()
+    monkeypatch.setattr(data_utils, "random", random.Random(0))
+    for _ in dataset:
+        pass
+    first_order = visited.copy()
+    visited.clear()
+    for _ in dataset:
+        pass
+
+    expected = list(range(1, 12, 2))
+    assert sorted(first_order) == expected
+    assert sorted(visited) == expected
+    assert first_order != expected
+    assert visited != first_order
+    assert dataset.files == original_files
 
 
 @pytest.mark.parametrize(

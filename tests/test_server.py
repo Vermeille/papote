@@ -1,26 +1,69 @@
+from pathlib import Path
+
+import pytest
 import torch
 
+import papote.train as training
 from papote.server import build_sampler, Printer
 from papote.model import make_transformer, transformer_from_checkpoint
 from papote.bpe import BPE
 
 
-def test_checkpoint_roundtrip(tmp_path):
+@pytest.mark.parametrize(
+    "experiment, special_tokens",
+    [
+        ("base", []),
+        ("think", ["<|THINK|>"]),
+        ("fim", ["<|SUFFIX|>", "<|PREFIX|>", "<|WRAP|>"]),
+    ],
+)
+def test_checkpoint_roundtrip(tmp_path, monkeypatch, experiment, special_tokens):
     """Ensure checkpoints saved by training can be loaded by the server."""
-    bpe = BPE()
-    model = make_transformer("tiny-1M", vocab_size=8, context_len=16)
-    checkpoint = {
-        "model_type": "tiny-1M",
-        "model": model.state_dict(),
-        "bpe": bpe.state_dict(),
-    }
+    fixtures = Path(__file__).parent.resolve()
+    bpe = BPE.load(str(fixtures / "bpe.json"))
+    inputs = torch.tensor([bpe.encode_text("hello world")])
+    loader = torch.utils.data.DataLoader(
+        torch.utils.data.TensorDataset(inputs, inputs.clone()), batch_size=1
+    )
+    monkeypatch.setattr(training.torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(training.torch, "compile", lambda model: model)
+    monkeypatch.setattr(
+        training.data,
+        "SynchronizedDataLoader",
+        lambda *args, **kwargs: loader,
+    )
+    monkeypatch.chdir(tmp_path)
+    training.train(
+        datapath=str(fixtures / "data"),
+        lr=1e-3,
+        chinchilla_factor=0.001,
+        model_size="tiny-1M",
+        pretrained=None,
+        bpe_path=str(fixtures / "bpe.json"),
+        batch_size=1,
+        global_batch_size=16,
+        rank=0,
+        world_size=1,
+        experiment=experiment,
+        ctx=16,
+        max_steps=1,
+        test_dir=str(fixtures / "data"),
+    )
 
-    path = tmp_path / "ckpt.pt"
-    torch.save(checkpoint, path)
-
-    ckpt = torch.load(path)
+    path = next((tmp_path / "model_tiny-1M").glob("ckpt_*.pth"))
+    ckpt = torch.load(path, map_location="cpu", weights_only=False)
     bpe2 = BPE()
     bpe2.load_state_dict(ckpt["bpe"])
+    expected_vocab = dict(bpe.vocab)
+    expected_vocab.update(
+        (token, len(bpe.vocab) + i) for i, token in enumerate(special_tokens)
+    )
+    assert bpe2.vocab == expected_vocab
+    text = "hello world é🙂"
+    assert bpe2.encode_text(text) == bpe.encode_text(text)
+    assert bpe2.decode_text(bpe2.encode_text(text)) == text
+    for token in special_tokens:
+        assert bpe2.encode_text(token) == [expected_vocab[token]]
     model2 = transformer_from_checkpoint(ckpt)
     load_res = model2.load_state_dict(ckpt["model"])
     assert not load_res.missing_keys

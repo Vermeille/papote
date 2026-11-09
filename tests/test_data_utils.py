@@ -13,6 +13,7 @@ from papote.data_utils import (
     Align,
     Tagger,
     NextTokenObjective,
+    ReservoirSampler,
     SeqWeightedLoss,
     binary_entropy,
 )
@@ -99,6 +100,17 @@ def test_next_token_objective():
     x_t, y_t = obj(tensor)
     assert torch.equal(x_t, torch.tensor([1, 2]))
     assert torch.equal(y_t, torch.tensor([2, 3]))
+
+
+def test_reservoir_sampling_stays_within_buffer_after_extra_adds(monkeypatch):
+    reservoir = ReservoirSampler(2)
+    for value in range(3):
+        reservoir.add(value)
+
+    monkeypatch.setattr("papote.data_utils.random.randint", lambda low, high: high)
+    assert reservoir.sample(replacement=3) == 1
+    assert reservoir.sample(replacement=4) == 3
+    assert reservoir.samples == [0, 4]
 
 
 def test_seq_weighted_loss_and_binary_entropy():
