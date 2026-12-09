@@ -26,8 +26,15 @@ class Canon(nn.Conv1d):
             self.weight[:, :, -1] = 1
 
     def forward(self, x):
-        x = F.pad(x.transpose(1, 2), (self.kernel_size - 1, 0))
-        return super().forward(x).transpose(1, 2)
+        # Transpose-free causal depthwise conv (exact match to Conv1d, faster under compile)
+        w = self.weight.squeeze(1).to(x.dtype)  # [D, K]
+        seq_len = x.shape[1]
+        out = x * w[:, -1]
+        for k in range(1, self.kernel_size):
+            if k >= seq_len:
+                break
+            out = out + F.pad(x[:, :-k, :], (0, 0, k, 0)) * w[:, self.kernel_size - 1 - k]
+        return out
 
 
 class SquaredReLU(nn.Module):
@@ -88,12 +95,21 @@ class SinusoidalPositional(torch.nn.Module):
 class Rotary(torch.nn.Module):
     _cache = {}
 
-    def __init__(self, dim, base=10000):
+    def __init__(self, dim, base=10000, max_seq_len=None):
         super().__init__()
         self.dim = dim
         self.base = base
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2).float() / dim))
         self.register_buffer("inv_freq", inv_freq)
+        if max_seq_len is not None and max_seq_len > 0:
+            t = torch.arange(int(max_seq_len), dtype=inv_freq.dtype)
+            freqs = torch.einsum("i,j->ij", t, inv_freq)
+            emb = torch.cat((freqs, freqs), dim=-1)
+            self.register_buffer("cos_cached", emb.cos(), persistent=False)
+            self.register_buffer("sin_cached", emb.sin(), persistent=False)
+        else:
+            self.register_buffer("cos_cached", None, persistent=False)
+            self.register_buffer("sin_cached", None, persistent=False)
 
     def _cache_key(self, device):
         return (self.dim, self.base, device)
@@ -101,17 +117,30 @@ class Rotary(torch.nn.Module):
     def forward(self, q, k, v, positions=None, seq_dim=-2):
         seq_len = q.shape[seq_dim]
         device = q.device
-        key = self._cache_key(device)
-        cos_cached, sin_cached, cached_len = self._cache.get(key, (None, None, 0))
-        needed_len = seq_len if positions is None else int(positions.max()) + 1
-        if cached_len < needed_len or cos_cached is None:
-            t = torch.arange(needed_len, device=device).type_as(self.inv_freq)
-            freqs = torch.einsum("i,j->ij", t, self.inv_freq)
-            emb = torch.cat((freqs, freqs), dim=-1).to(device)
-            cos_cached = emb.cos()
-            sin_cached = emb.sin()
-            cached_len = needed_len
-            self._cache[key] = (cos_cached, sin_cached, cached_len)
+        if (
+            self.cos_cached is not None
+            and positions is None
+            and seq_len <= self.cos_cached.shape[0]
+        ):
+            cos_cached, sin_cached = self.cos_cached, self.sin_cached
+        elif (
+            self.cos_cached is not None
+            and positions is not None
+            and int(positions.max()) + 1 <= self.cos_cached.shape[0]
+        ):
+            cos_cached, sin_cached = self.cos_cached, self.sin_cached
+        else:
+            key = self._cache_key(device)
+            cos_cached, sin_cached, cached_len = self._cache.get(key, (None, None, 0))
+            needed_len = seq_len if positions is None else int(positions.max()) + 1
+            if cached_len < needed_len or cos_cached is None:
+                t = torch.arange(needed_len, device=device).type_as(self.inv_freq)
+                freqs = torch.einsum("i,j->ij", t, self.inv_freq)
+                emb = torch.cat((freqs, freqs), dim=-1).to(device)
+                cos_cached = emb.cos()
+                sin_cached = emb.sin()
+                cached_len = needed_len
+                self._cache[key] = (cos_cached, sin_cached, cached_len)
         if positions is None:
             cos, sin = cos_cached[:seq_len], sin_cached[:seq_len]
             ndim = q.ndim
@@ -157,9 +186,13 @@ class Rotary(torch.nn.Module):
         cos: torch.Tensor,
         sin: torch.Tensor,
     ) -> torch.Tensor:
+        cos_q = cos.to(q.dtype)
+        sin_q = sin.to(q.dtype)
+        cos_k = cos_q if k.dtype == q.dtype else cos.to(k.dtype)
+        sin_k = sin_q if k.dtype == q.dtype else sin.to(k.dtype)
         return (
-            (q * cos) + (self.rotate_half(q) * sin),
-            (k * cos) + (self.rotate_half(k) * sin),
+            (q * cos_q) + (self.rotate_half(q) * sin_q),
+            (k * cos_k) + (self.rotate_half(k) * sin_k),
             v,
         )
 
@@ -192,15 +225,26 @@ class ScaledSinosoidal(SinusoidalPositional):
 
 
 class SelfAttention(nn.Module):
-    def __init__(self, hidden_size, num_heads, head_size, rotary=True):
+    def __init__(
+        self,
+        hidden_size,
+        num_heads,
+        head_size,
+        rotary=True,
+        bf16_sdpa=True,
+        max_seq_len=None,
+    ):
         super().__init__()
         self.num_heads = num_heads
         self.head_size = head_size
+        self.bf16_sdpa = bf16_sdpa
         self.qkv = fan_in_init(nn.Linear(hidden_size, head_size * num_heads * 4))
         self.fc = tu.constant_init(
             nn.Linear(head_size * num_heads, hidden_size, bias=False), 0
         )
-        self.rotary = Rotary(head_size) if rotary else NoRotary()
+        self.rotary = (
+            Rotary(head_size, max_seq_len=max_seq_len) if rotary else NoRotary()
+        )
 
     def forward(self, x, kv_cache=None, positions=None):
         b, l, h, d = x.shape[0], x.shape[1], self.num_heads, self.head_size
@@ -216,9 +260,14 @@ class SelfAttention(nn.Module):
             # update cache
             kv_cache[:] = [k, v]
         q, k, v = self.rotary(q, k, v, positions=positions)
-        att = nn.functional.scaled_dot_product_attention(
-            q.float(), k.float(), v.float(), is_causal=kv_cache is None
-        ).to(x.dtype) * torch.sigmoid(g)
+        if self.bf16_sdpa:
+            att = nn.functional.scaled_dot_product_attention(
+                q, k, v, is_causal=kv_cache is None
+            ).to(x.dtype) * torch.sigmoid(g)
+        else:
+            att = nn.functional.scaled_dot_product_attention(
+                q.float(), k.float(), v.float(), is_causal=kv_cache is None
+            ).to(x.dtype) * torch.sigmoid(g)
         # bhld -> blhd
         att = att.permute(0, 2, 1, 3).contiguous().reshape(b, l, h * d)
         return self.fc(att)
@@ -281,10 +330,25 @@ class SwiGLU(nn.Module):
 
 
 class TransformerBlock(nn.Module):
-    def __init__(self, hidden_size, num_heads, head_size, rotary=True):
+    def __init__(
+        self,
+        hidden_size,
+        num_heads,
+        head_size,
+        rotary=True,
+        bf16_sdpa=True,
+        max_seq_len=None,
+    ):
         super().__init__()
         self.layer_norm1 = nn.RMSNorm(hidden_size, elementwise_affine=True)
-        self.sa = SelfAttention(hidden_size, num_heads, head_size, rotary=rotary)
+        self.sa = SelfAttention(
+            hidden_size,
+            num_heads,
+            head_size,
+            rotary=rotary,
+            bf16_sdpa=bf16_sdpa,
+            max_seq_len=max_seq_len,
+        )
         self.canon_a = Canon(hidden_size, 4)
         self.layer_norm2 = nn.RMSNorm(hidden_size, elementwise_affine=True)
         self.canon_c = Canon(hidden_size, 4)
@@ -304,7 +368,7 @@ class TransformerBlock(nn.Module):
 
 
 class TokenDict(nn.Module):
-    def __init__(self, num_tokens, hidden_size, tied_embedding=False):
+    def __init__(self, num_tokens, hidden_size, tied_embedding=False, unembed_init="zero"):
         super().__init__()
         self.num_tokens = num_tokens
         self.hidden_size = hidden_size
@@ -315,6 +379,9 @@ class TokenDict(nn.Module):
 
         if tied_embedding:
             self.unembed.weight = self.token_embedding.weight
+        elif unembed_init == "zero":
+            nn.init.zeros_(self.unembed.weight)
+            nn.init.zeros_(self.unembed.bias)
         else:
             # Keep the predictor live while starting with modest logit variance.
             tu.xavier(self.unembed)
@@ -346,16 +413,30 @@ class Transformer(nn.Module):
         head_size,
         context_size,
         rotary: bool = True,
+        bf16_sdpa: bool = True,
+        chunked_ce: bool = True,
+        unembed_init: str = "zero",
     ):
         super().__init__()
         self.register_buffer("context_size", torch.tensor(context_size))
         self.register_buffer("rotary_flag", torch.tensor(rotary))
-        self.token_embedding = TokenDict(num_tokens, hidden_size, tied_embedding=False)
+        self.bf16_sdpa = bool(bf16_sdpa)
+        self.chunked_ce = bool(chunked_ce)
+        self.token_embedding = TokenDict(
+            num_tokens, hidden_size, tied_embedding=False, unembed_init=unembed_init
+        )
         self.layer_norm_in = nn.RMSNorm(hidden_size, elementwise_affine=True)
 
         self.transformer_blocks = nn.ModuleList(
             [
-                TransformerBlock(hidden_size, num_heads, head_size, rotary=rotary)
+                TransformerBlock(
+                    hidden_size,
+                    num_heads,
+                    head_size,
+                    rotary=rotary,
+                    bf16_sdpa=bf16_sdpa,
+                    max_seq_len=context_size,
+                )
                 for _ in range(num_layers)
             ]
         )
@@ -424,7 +505,7 @@ class Transformer(nn.Module):
                 kv_cache[i] if kv_cache else None,
                 positions=positions,
             )
-        if output_ids is not None and loss_fn is F.cross_entropy:
+        if output_ids is not None and loss_fn is F.cross_entropy and not self.chunked_ce:
             linear_ce = getattr(F, "linear_cross_entropy", None)
             if linear_ce is not None:
                 weight = self.token_embedding.unembed.weight
@@ -444,6 +525,20 @@ class Transformer(nn.Module):
                     reduction="none",
                     options=torch.nn.LinearCrossEntropyOptions(),
                 ).view_as(output_ids)
+
+        if output_ids is not None and self.chunked_ce:
+            seq_len = outputs.shape[1]
+            chunk = 128
+            losses = []
+            for s in range(0, seq_len, chunk):
+                e = min(s + chunk, seq_len)
+                logits_c = self.token_embedding(
+                    input_ids, outputs[:, s:e, :], embed=False
+                ).float()
+                losses.append(
+                    loss_fn(logits_c.transpose(2, 1), output_ids[:, s:e], reduction="none")
+                )
+            return torch.cat(losses, dim=1)
 
         logits = self.token_embedding(input_ids, outputs, embed=False)
         if output_ids is not None:
