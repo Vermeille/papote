@@ -703,8 +703,8 @@ if __name__ == "__main__":
         help="Resume full training state (model, optimizer, LR scheduler, iters, num_tokens) from a checkpoint",
     )
     parser.add_argument("--bpe")
-    parser.add_argument("--batch-size", type=int, default=32)
-    parser.add_argument("--global-batch-size", type=int, default=500_000)
+    parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--global-batch-size", type=int, default=16_384)
     parser.add_argument("--data", default="data/")
     parser.add_argument("--experiment", default="base", choices=EXPERIMENTS.keys())
     parser.add_argument("--max-steps", type=int, default=100)
