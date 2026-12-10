@@ -171,6 +171,7 @@ class ChunkSampler(IterableDataset):
         *,
         rank=0,
         world_size=1,
+        extensions=None,
     ):
         if world_size < 1 or not 0 <= rank < world_size:
             raise ValueError("Expected world_size >= 1 and 0 <= rank < world_size")
@@ -181,6 +182,11 @@ class ChunkSampler(IterableDataset):
         # Store these in the parent process; spawned workers have no process group.
         self.rank = rank
         self.world_size = world_size
+        self.extensions = (
+            {ext.lower() for ext in extensions}
+            if extensions is not None
+            else txt_extensions
+        )
 
         # load list of files to ignore from directory/ignore.txt
         ignore_path = os.path.join(directory, "ignore.txt")
@@ -193,7 +199,7 @@ class ChunkSampler(IterableDataset):
         for root, dirs, files in os.walk(directory):
             for file in files:
                 fpath = os.path.join(root, file)
-                if not any(file.lower().endswith(ext) for ext in txt_extensions):
+                if not any(file.lower().endswith(ext) for ext in self.extensions):
                     continue
                 if fpath in ignore:
                     print("ignoring", fpath)

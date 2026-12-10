@@ -32,3 +32,4 @@ def test_options_base_parse_unknown_option():
 def test_txt_extensions_contains_common():
     assert ".txt" in txt_extensions
     assert ".md" in txt_extensions
+    assert ".py" not in txt_extensions

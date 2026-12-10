@@ -9,11 +9,9 @@ txt_extensions = {
     ".epub",
     ".pdf",
     ".docx",
-    ".py",
     ".md",
-    ".json",
     ".xml",
-    ".html"
+    ".html",
 }
 
 

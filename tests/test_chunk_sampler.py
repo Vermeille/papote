@@ -177,3 +177,15 @@ def test_synchronized_loader_stops_all_ranks_at_shortest_shard(tmp_path):
     )
     assert (tmp_path / '0.txt').read_text() == '2,2'
     assert (tmp_path / '1.txt').read_text() == '2,2'
+
+
+def test_chunk_sampler_skips_py_by_default_and_supports_custom_extensions(tmp_path):
+    (tmp_path / "story.txt").write_text("1 2")
+    (tmp_path / "note.md").write_text("3 4")
+    (tmp_path / "scraper.py").write_text("5 6")
+
+    default_ds = ChunkSampler(tmp_path, 2, "", parse_tokens)
+    assert [Path(p).name for p in default_ds.files] == ["note.md", "story.txt"]
+
+    py_ds = ChunkSampler(tmp_path, 2, "", parse_tokens, extensions={".py"})
+    assert [Path(p).name for p in py_ds.files] == ["scraper.py"]
