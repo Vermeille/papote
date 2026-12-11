@@ -217,6 +217,214 @@ class CosineDecayWithFloor:
         self._apply_schedule()
 
 
+class WarmupStableDecay:
+    """Warmup-Stable-Decay (WSD) scheduler supporting manual 2-phase (WS + Decay) training.
+
+    Phases:
+      - ``"ws"``: cosine warmup ``0 -> 1`` over ``warmup_iters`` (with Muon momentum
+        warmup ``mom_start -> target_momentum``), then holds constant at ``1.0``.
+      - ``"decay"``: starts at ``1.0`` (with momentum already at ``target_momentum``)
+        and decays smoothly to ``min_lr_ratio`` over ``decay_iters`` using
+        ``decay_shape`` (``"cosine"``, ``"linear"``, or ``"sqrt"``).
+      - ``"full"``: single-run WSD (warmup -> stable -> decay over the last
+        ``decay_iters`` of ``total_iters``).
+
+    When ``load_state_dict`` receives a checkpoint from ``phase="ws"`` while the
+    active scheduler is in ``phase="decay"``, it transitions cleanly to decay step 0
+    while keeping all restored optimizer momentum/variance state intact. Resuming a
+    ``phase="decay"`` checkpoint in ``phase="decay"`` restores ``last_epoch``.
+    """
+
+    def __init__(
+        self,
+        optimizer,
+        total_iters: int,
+        *,
+        phase: str = "ws",
+        warmup_ratio: float = 0.01,
+        decay_iters: int | None = None,
+        decay_shape: str = "cosine",
+        min_lr_ratio: float = 0.0,
+        mom_warmup_iters: int = 300,
+        mom_start: float = 0.85,
+    ):
+        if phase not in ("ws", "decay", "full"):
+            raise ValueError(f"Expected phase in ('ws', 'decay', 'full'), got {phase!r}")
+        if decay_shape not in ("cosine", "linear", "sqrt"):
+            raise ValueError(
+                f"Expected decay_shape in ('cosine', 'linear', 'sqrt'), got {decay_shape!r}"
+            )
+        self.optimizer = optimizer
+        self.total_iters = max(1, int(total_iters))
+        self.phase = phase
+        self.warmup_ratio = float(warmup_ratio)
+        self.decay_iters = max(
+            1,
+            int(decay_iters)
+            if decay_iters is not None
+            else (
+                self.total_iters
+                if phase == "decay"
+                else max(1, int(round(self.total_iters * 0.2)))
+            ),
+        )
+        self.decay_shape = decay_shape
+        self.min_lr_ratio = float(min_lr_ratio)
+        self.mom_warmup_iters = max(0, int(mom_warmup_iters))
+        self.mom_start = float(mom_start)
+        self.last_epoch = 0
+        self.transitioned_from_ws = False
+        for group in self.optimizer.param_groups:
+            group.setdefault("initial_lr", group["lr"])
+            if "momentum" in group:
+                group.setdefault("target_momentum", group["momentum"])
+        self._apply_schedule()
+
+    def _decay_coeff(self, progress: float) -> float:
+        p = min(1.0, max(0.0, progress))
+        if self.decay_shape == "cosine":
+            return 0.5 * (1.0 + math.cos(math.pi * p))
+        if self.decay_shape == "linear":
+            return 1.0 - p
+        return 1.0 - math.sqrt(p)
+
+    def _apply_schedule(self):
+        if self.phase == "decay":
+            progress = min(1.0, self.last_epoch / max(1, self.decay_iters))
+            coeff = self._decay_coeff(progress)
+            lr_mul = self.min_lr_ratio + (1.0 - self.min_lr_ratio) * coeff
+            mom_frac = 1.0
+        else:
+            warmup = int(self.total_iters * self.warmup_ratio)
+            if warmup > 0 and self.last_epoch < warmup:
+                lr_mul = 0.5 * (1.0 - math.cos(math.pi * self.last_epoch / warmup))
+            elif self.phase == "ws":
+                lr_mul = 1.0
+            else:
+                decay_start = max(warmup, self.total_iters - self.decay_iters)
+                if self.last_epoch < decay_start:
+                    lr_mul = 1.0
+                else:
+                    progress = min(
+                        1.0,
+                        (self.last_epoch - decay_start) / max(1, self.decay_iters),
+                    )
+                    coeff = self._decay_coeff(progress)
+                    lr_mul = self.min_lr_ratio + (1.0 - self.min_lr_ratio) * coeff
+
+            eff_mom_warmup = (
+                min(self.mom_warmup_iters, max(1, int(self.total_iters * 0.1)))
+                if self.mom_warmup_iters > 0
+                else 0
+            )
+            mom_frac = (
+                min(1.0, self.last_epoch / eff_mom_warmup)
+                if eff_mom_warmup > 0
+                else 1.0
+            )
+
+        for group in self.optimizer.param_groups:
+            group["lr"] = lr_mul * group["initial_lr"]
+            if "target_momentum" in group:
+                group["momentum"] = (
+                    (1.0 - mom_frac) * self.mom_start
+                    + mom_frac * group["target_momentum"]
+                )
+
+    def step(self):
+        self.last_epoch += 1
+        self._apply_schedule()
+
+    def state_dict(self):
+        return {"last_epoch": self.last_epoch, "phase": self.phase}
+
+    def load_state_dict(self, state_dict):
+        saved_phase = state_dict.get("phase")
+        if self.phase == "decay" and saved_phase != "decay":
+            self.last_epoch = 0
+            self.transitioned_from_ws = True
+        else:
+            self.last_epoch = int(state_dict.get("last_epoch", 0))
+            self.transitioned_from_ws = False
+        self._apply_schedule()
+
+
+def build_scheduler(
+    optimizer,
+    *,
+    schedule: str,
+    total_iters: int,
+    phase: str = "ws",
+    warmup_ratio: float = 0.01,
+    min_lr_ratio: float = 0.05,
+    decay_iters: int | None = None,
+    decay_shape: str = "cosine",
+):
+    if schedule == "cosine":
+        return CosineDecayWithFloor(
+            optimizer,
+            total_iters,
+            warmup_ratio=warmup_ratio,
+            min_lr_ratio=min_lr_ratio,
+        )
+    if schedule == "wsd":
+        return WarmupStableDecay(
+            optimizer,
+            total_iters,
+            phase=phase,
+            warmup_ratio=warmup_ratio,
+            decay_iters=decay_iters,
+            decay_shape=decay_shape,
+            min_lr_ratio=min_lr_ratio,
+        )
+    raise ValueError(f"Unknown schedule {schedule!r}; expected 'cosine' or 'wsd'")
+
+
+def restore_training_state(
+    recipe,
+    resume_ckpt: dict,
+    opt_cb,
+    scheduler,
+    *,
+    override_initial_lrs: list[float] | None = None,
+):
+    """Restore model + full optimizer state from ``resume_ckpt``.
+
+    Preserves the new run's gradient accumulation / clipping config on ``opt_cb``
+    (preventing torchelie's ``AutoStateDict`` from clobbering them) and reapplies
+    the active LR schedule after optimizer state restoration so WS -> Decay keeps
+    every AdamW/Muon moment buffer intact while starting decay cleanly from peak LR.
+    """
+    keep_accum = opt_cb.accumulation
+    keep_grad_mul = opt_cb.grad_multiplier
+    keep_clip = opt_cb.clip_grad_norm
+
+    recipe.load_state_dict(resume_ckpt)
+
+    opt_cb.accumulation = keep_accum
+    opt_cb.grad_multiplier = keep_grad_mul
+    opt_cb.clip_grad_norm = keep_clip
+
+    groups = opt_cb.opt.param_groups
+    if override_initial_lrs is not None:
+        if len(override_initial_lrs) != len(groups):
+            raise ValueError(
+                f"Expected {len(groups)} override LRs, got {len(override_initial_lrs)}"
+            )
+        for group, new_lr in zip(groups, override_initial_lrs):
+            group["initial_lr"] = float(new_lr)
+    else:
+        for group in groups:
+            group.setdefault("initial_lr", group["lr"])
+
+    for group in groups:
+        if "momentum" in group:
+            group.setdefault("target_momentum", group["momentum"])
+
+    if scheduler is not None:
+        scheduler._apply_schedule()
+
+
 def _is_input_embedding(name: str, p: torch.Tensor) -> bool:
     return p.ndim == 2 and "embedding" in name and "unembed" not in name
 
@@ -380,6 +588,11 @@ def train(
     embed_lr=None,
     clip_grad=1.0,
     min_lr_ratio=0.05,
+    schedule="cosine",
+    phase="ws",
+    decay_iters=None,
+    decay_shape="cosine",
+    warmup_ratio=0.01,
 ):
     device = (
         torch.device("cuda", rank) if torch.cuda.is_available() else torch.device("cpu")
@@ -435,6 +648,11 @@ def train(
         m = torch.compile(basem)
 
     if pretrained is not None:
+        if schedule == "wsd" and phase == "decay":
+            print(
+                "WARNING: running WSD decay with --pretrained resets optimizer state! "
+                "Use --resume <ws_ckpt.pth> to preserve AdamW/Muon optimizer buffers."
+            )
         tch.utils.load_state_dict_forgiving(m, checkpoint["model"], fit_dst_size=True)
     print(m)
     sampler = data.ChunkSampler(
@@ -603,14 +821,31 @@ def train(
         if rank == 0 and torch.cuda.is_available()
         else None,
     )
+    explicit_lr_override = (
+        lr is not None or muon_lr is not None or embed_lr is not None
+    )
+    initial_lrs_before_sched = [float(g["lr"]) for g in optimizer.param_groups]
+    scheduler = build_scheduler(
+        optimizer,
+        schedule=schedule,
+        total_iters=num_iters,
+        phase=phase,
+        warmup_ratio=warmup_ratio if pretrained is None else 0.0,
+        min_lr_ratio=min_lr_ratio,
+        decay_iters=decay_iters,
+        decay_shape=decay_shape,
+    )
+
+    opt_cb = tcb.Optimizer(
+        optimizer,
+        log_lr=True,
+        clip_grad_norm=clip_grad if clip_grad and clip_grad > 0 else None,
+        accumulation=ACCUMULATION,
+        grad_multiplier=ACCUMULATION,
+    )
     callbacks = [
-        tcb.Optimizer(
-            optimizer,
-            log_lr=True,
-            clip_grad_norm=clip_grad if clip_grad and clip_grad > 0 else None,
-            accumulation=ACCUMULATION,
-            grad_multiplier=ACCUMULATION,
-        ),
+        tcb.LRSched(scheduler, metric=None, step_each_batch=True),
+        opt_cb,
     ]
     if torch.cuda.is_available():
         callbacks.extend(
@@ -623,19 +858,6 @@ def train(
                 tcb.Log("num_tokens", "num_tokens"),
                 # BestAndWorst(bpe),
             ]
-        )
-        callbacks.insert(
-            0,
-            tcb.LRSched(
-                CosineDecayWithFloor(
-                    optimizer,
-                    num_iters,
-                    warmup_ratio=0.01 if pretrained is None else 0.0,
-                    min_lr_ratio=min_lr_ratio,
-                ),
-                metric=None,
-                step_each_batch=True,
-            ),
         )
     recipe.callbacks.add_callbacks(callbacks)
     if torch.cuda.is_available():
@@ -655,7 +877,15 @@ def train(
     try:
         recipe.to(device)
         if resume_ckpt is not None:
-            recipe.load_state_dict(resume_ckpt)
+            restore_training_state(
+                recipe,
+                resume_ckpt,
+                opt_cb,
+                scheduler,
+                override_initial_lrs=(
+                    initial_lrs_before_sched if explicit_lr_override else None
+                ),
+            )
             resumed_iters = int(
                 resume_ckpt.get("callbacks", {}).get("state", {}).get("iters", 0)
             )
@@ -665,10 +895,18 @@ def train(
                 .get("metrics", {})
                 .get("num_tokens", 0)
             )
-            print(
-                f"Resumed full training state from {resume} "
-                f"(iters={resumed_iters}, num_tokens={resumed_toks / 1e6:.2f}M)"
-            )
+            if isinstance(scheduler, WarmupStableDecay) and scheduler.transitioned_from_ws:
+                print(
+                    f"Transitioned WSD WS -> Decay from {resume} "
+                    f"(preserved full optimizer state, decay_iters={scheduler.decay_iters}, "
+                    f"shape={scheduler.decay_shape}, min_lr_ratio={scheduler.min_lr_ratio}, "
+                    f"prior iters={resumed_iters}, num_tokens={resumed_toks / 1e6:.2f}M)"
+                )
+            else:
+                print(
+                    f"Resumed full training state from {resume} "
+                    f"(iters={resumed_iters}, num_tokens={resumed_toks / 1e6:.2f}M)"
+                )
         recipe.run(max_steps)
     finally:
         if recipe.trackio_run is not None:
@@ -690,6 +928,36 @@ if __name__ == "__main__":
     parser.add_argument("--optimizer", default="muon", choices=["muon", "adamw"])
     parser.add_argument("--clip-grad", type=float, default=1.0)
     parser.add_argument("--min-lr-ratio", type=float, default=0.05)
+    parser.add_argument(
+        "--schedule",
+        default="cosine",
+        choices=["cosine", "wsd"],
+        help="LR schedule: 'cosine' (default) or 'wsd' (Warmup-Stable-Decay)",
+    )
+    parser.add_argument(
+        "--phase",
+        default="ws",
+        choices=["ws", "decay", "full"],
+        help="WSD phase when --schedule wsd: 'ws' (warmup+stable), 'decay' (resume from WS keeping optimizer state), or 'full'",
+    )
+    parser.add_argument(
+        "--decay-iters",
+        type=int,
+        default=None,
+        help="Microbatch count for WSD decay phase (defaults to 20%% of total_iters if omitted)",
+    )
+    parser.add_argument(
+        "--decay-shape",
+        default="cosine",
+        choices=["cosine", "linear", "sqrt"],
+        help="Decay curve shape for WSD decay phase (default: cosine)",
+    )
+    parser.add_argument(
+        "--warmup-ratio",
+        type=float,
+        default=0.01,
+        help="Warmup fraction of total_iters (default: 0.01)",
+    )
     parser.add_argument(
         "--output-dir",
         default=None,
@@ -735,6 +1003,11 @@ if __name__ == "__main__":
         embed_lr=args.embed_lr,
         clip_grad=args.clip_grad,
         min_lr_ratio=args.min_lr_ratio,
+        schedule=args.schedule,
+        phase=args.phase,
+        decay_iters=args.decay_iters,
+        decay_shape=args.decay_shape,
+        warmup_ratio=args.warmup_ratio,
     )
 
     if torch.cuda.is_available():

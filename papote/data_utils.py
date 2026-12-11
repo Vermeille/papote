@@ -188,24 +188,32 @@ class ChunkSampler(IterableDataset):
             else txt_extensions
         )
 
-        # load list of files to ignore from directory/ignore.txt
-        ignore_path = os.path.join(directory, "ignore.txt")
-        ignore = set()
-        if os.path.exists(ignore_path):
-            with open(ignore_path, "r") as f:
-                ignore = set(f.read().split("\n"))
-        # recursively iterate over all files in directory
-        self.files = []
-        for root, dirs, files in os.walk(directory):
-            for file in files:
-                fpath = os.path.join(root, file)
-                if not any(file.lower().endswith(ext) for ext in self.extensions):
-                    continue
-                if fpath in ignore:
-                    print("ignoring", fpath)
-                    continue
-                self.files.append(fpath)
-        self.files.sort()
+        if os.path.isfile(directory):
+            with open(directory, "r") as f:
+                self.files = [
+                    line.strip()
+                    for line in f
+                    if line.strip() and not line.lstrip().startswith("#")
+                ]
+        else:
+            # load list of files to ignore from directory/ignore.txt
+            ignore_path = os.path.join(directory, "ignore.txt")
+            ignore = set()
+            if os.path.exists(ignore_path):
+                with open(ignore_path, "r") as f:
+                    ignore = set(f.read().split("\n"))
+            # recursively iterate over all files in directory
+            self.files = []
+            for root, dirs, files in os.walk(directory):
+                for file in files:
+                    fpath = os.path.join(root, file)
+                    if not any(file.lower().endswith(ext) for ext in self.extensions):
+                        continue
+                    if fpath in ignore:
+                        print("ignoring", fpath)
+                        continue
+                    self.files.append(fpath)
+            self.files.sort()
 
         print("found", len(self.files), "files")
 
