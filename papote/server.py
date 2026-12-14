@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from papote.train import LogCtxLoss
 import os
 from flask import Flask, render_template
@@ -10,7 +11,7 @@ import sys
 from types import SimpleNamespace
 from colored import fg, bg, attr
 from papote.bpe import BPE
-from papote.model import Transformer, transformer_from_checkpoint
+from papote.model import Transformer, load_checkpoint, transformer_from_checkpoint
 import papote.sampler as S
 from papote.utils import OptionsBase
 
@@ -45,9 +46,9 @@ class Printer:
                     '</b>')
             self.num_sent += len(prompt)
             return
-        color = self.colors[int(min(prob, 0.99) * len(self.colors))]
+        color = self.colors[int(min(float(prob), 0.99) * len(self.colors))]
         self.send('<span style="color: ' + color + '">' +
-                  self.bpe.decode_text([next_token]) +
+                  self.bpe.decode_text([int(next_token)]) +
                   '</span>')
         socketio.sleep(0.01)
         self.num_sent += 1
@@ -99,10 +100,17 @@ def start_background_thread(req):
     sampler = build_sampler(model, bpe, ontoken, **vars(opts))
     current_story = ''
     socketio.emit('start', None)
-    with torch.inference_mode():
+    use_cuda = next(model.parameters()).is_cuda
+    cast = (
+        torch.autocast('cuda', dtype=torch.bfloat16)
+        if use_cuda
+        else nullcontext()
+    )
+    with torch.inference_mode(), cast:
         sampler.sample(prompt)
     socketio.emit('token_generated', ' EOF')
     socketio.emit('end', None)
+    os.makedirs('generated', exist_ok=True)
     filename = str(int(time.time())) + ''.join(
         c for c in prompt if c.isalnum() or c in ' _-')
     with open(f'generated/{filename}.txt', 'w') as f:
@@ -163,8 +171,14 @@ def index():
     <div id="output"></div>
     <ul>""" + '\n'.join(
         f'<li><a href="generated/{filename}">{filename}</a></li>'
-        for filename in sorted(os.listdir('generated'),
-                               reverse=True)) + """</ul>
+        for filename in sorted(
+            (
+                f
+                for f in (os.listdir('generated') if os.path.isdir('generated') else ())
+                if os.path.isfile(os.path.join('generated', f))
+            ),
+            reverse=True,
+        )) + """</ul>
 </body>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.0.1/socket.io.js"></script>
 <script>
@@ -213,18 +227,7 @@ function generate() {
 
 
 if __name__ == '__main__':
-    # Load the BPE
-    checkpoint = torch.load(sys.argv[1], map_location='cpu', weights_only=False)
-
-    bpe = BPE()
-    bpe.load_state_dict(checkpoint['bpe'])
-
-    # Load the model
-    model = transformer_from_checkpoint(checkpoint)
-    model.eval()
-    modelc = torch.compile(model)
-    print(modelc.load_state_dict(checkpoint['model']))
-    del checkpoint
+    model, bpe = load_checkpoint(sys.argv[1])
 
     # Sample from the model
     socketio.run(app, debug=True, host='0.0.0.0')

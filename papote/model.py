@@ -701,6 +701,33 @@ def transformer_from_checkpoint(checkpoint):
     )
 
 
+def load_checkpoint(path, device=None):
+    """Load a Papote ``.pth`` checkpoint and return ``(model, bpe)`` ready for inference.
+
+    Handles PyTorch 2.6+ ``weights_only=False``, compiled (``_orig_mod.``) and
+    uncompiled state dicts, RoPE context/base restoration, and device placement.
+    """
+    import __main__
+    from papote.bpe import BPE
+
+    if not hasattr(__main__, "LogCtxLoss"):
+        from papote.train import LogCtxLoss
+
+        __main__.LogCtxLoss = LogCtxLoss
+
+    checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+    bpe = BPE()
+    bpe.load_state_dict(checkpoint["bpe"])
+
+    model = transformer_from_checkpoint(checkpoint)
+    state = {k.replace("_orig_mod.", ""): v for k, v in checkpoint["model"].items()}
+    model.load_state_dict(state, strict=True)
+    if device is None:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = model.to(device).eval()
+    return model, bpe
+
+
 def list_models():
     from model_specs.tiny import list_models as tiny
     from model_specs.fim import list_models as fim

@@ -1,10 +1,11 @@
+from contextlib import nullcontext
 from typing import Optional
 import readline
 import torch
 import sys
 from types import SimpleNamespace
 from papote.bpe import BPE
-from papote.model import Transformer, transformer_from_checkpoint
+from papote.model import Transformer, load_checkpoint, transformer_from_checkpoint
 from papote.sampler import default_sampler
 from papote.interactive import build_sampler as interactive_sampler, Printer
 from papote.utils import OptionsBase
@@ -48,27 +49,21 @@ def build_sampler(model, bpe, opts):
 
 
 if __name__ == '__main__':
-    # Load the BPE
-    checkpoint = torch.load(sys.argv[1], map_location='cpu')
-    CTX = checkpoint['model']['_orig_mod.positional_embedding'].shape[1]
+    model, bpe = load_checkpoint(sys.argv[1])
 
-    bpe = BPE()
-    bpe.load_state_dict(checkpoint['bpe'])
-
-    # Load the model
-    model = transformer_from_checkpoint(checkpoint)
-    modelc = torch.compile(model)
-    modelc.load_state_dict(checkpoint['model'])
-    model.eval()
-    del checkpoint
-
-    opts = Options(sys.argv[2], 1024)
+    opts = Options(sys.argv[2], int(model.context_size.item()))
     # Sample from the model
     sampler = build_sampler(model, bpe, dict(opts.__dict__))
     history = f'{opts.from_}>'
     print(f'{opts.from_}> ', end='')
     to_ = 'moi' if len(sys.argv) < 4 else sys.argv[3]
-    with torch.inference_mode():
+    use_cuda = next(model.parameters()).is_cuda
+    cast = (
+        torch.autocast('cuda', dtype=torch.bfloat16)
+        if use_cuda
+        else nullcontext()
+    )
+    with torch.inference_mode(), cast:
         while True:
             text = input(' ').replace('\\n', '\n')
             if not text:

@@ -3,9 +3,12 @@ from pathlib import Path
 import pytest
 import torch
 
+import papote.chat as chat
+import papote.interactive as interactive
+import papote.server as server
 import papote.train as training
 from papote.server import build_sampler, Printer
-from papote.model import make_transformer, transformer_from_checkpoint
+from papote.model import load_checkpoint, make_transformer, transformer_from_checkpoint
 from papote.bpe import BPE
 
 
@@ -101,4 +104,72 @@ def test_build_sampler_uses_printer():
 
     sampler.event_handler([1, 2], 1, 0.5, 0.0)
     assert sent, "send should be called by the printer"
+
+
+@pytest.mark.parametrize("compiled_prefix", [False, True])
+def test_load_checkpoint_handles_compiled_uncompiled_and_rope_base(
+    tmp_path, compiled_prefix
+):
+    """``load_checkpoint`` loads compiled/uncompiled checkpoints and restores ABF RoPE."""
+    fixtures = Path(__file__).parent.resolve()
+    bpe = BPE.load(str(fixtures / "bpe.json"))
+    model = make_transformer("tiny-1M", len(bpe.vocab), 32, rope_base=50000.0)
+    sd = model.state_dict()
+    if compiled_prefix:
+        sd = {f"_orig_mod.{k}": v for k, v in sd.items()}
+
+    ckpt_path = tmp_path / "ckpt.pth"
+    torch.save(
+        {
+            "model": sd,
+            "bpe": bpe.state_dict(),
+            "model_type": "tiny-1M",
+        },
+        ckpt_path,
+    )
+
+    loaded, loaded_bpe = load_checkpoint(ckpt_path, device=torch.device("cpu"))
+    assert int(loaded.context_size.item()) == 32
+    rot = loaded.transformer_blocks[0].sa.rotary
+    assert rot.base == pytest.approx(50000.0, rel=1e-3)
+    assert tuple(rot.cos_cached.shape)[0] == 32
+    assert loaded_bpe.vocab == bpe.vocab
+
+
+def test_interactive_printer_and_chat_sampler_with_real_bpe(capsys):
+    """Interactive ``Printer`` and ``chat.build_sampler`` work with real ``BPE``."""
+    fixtures = Path(__file__).parent.resolve()
+    bpe = BPE.load(str(fixtures / "bpe.json"))
+    model = make_transformer("tiny-1M", len(bpe.vocab), 16)
+
+    ids = bpe.encode_text("hello world")
+    printer = interactive.Printer(bpe, separator="")
+    printer(ids, None, None, None)
+    printer(ids, ids[0], torch.tensor(0.5), torch.tensor(-0.1))
+    out = capsys.readouterr().out
+    assert "hello world" in out
+
+    opts = chat.Options("alice", 16)
+    sampler = chat.build_sampler(model, bpe, dict(opts.__dict__))
+    assert isinstance(sampler.event_handler, interactive.Printer)
+    assert sampler.event_handler.print_prompt is False
+
+
+def test_server_index_ignores_subdirectories_and_missing_dir(tmp_path, monkeypatch):
+    """``server.index()`` handles missing ``generated/`` and skips subdirectories."""
+    monkeypatch.chdir(tmp_path)
+    client = server.app.test_client()
+
+    resp = client.get("/")
+    assert resp.status_code == 200
+
+    gen_dir = tmp_path / "generated"
+    (gen_dir / "nested_run").mkdir(parents=True)
+    (gen_dir / "story.txt").write_text("bonjour", encoding="utf-8")
+
+    resp2 = client.get("/")
+    html_body = resp2.get_data(as_text=True)
+    assert resp2.status_code == 200
+    assert "story.txt" in html_body
+    assert "nested_run" not in html_body
 

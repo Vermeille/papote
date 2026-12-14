@@ -219,7 +219,7 @@ class Sampler:
 
                 probs = F.softmax(cfg_logits, dim=-1)
                 next_idx = torch.multinomial(probs, 1).item()
-                next_token = idx[next_idx]
+                next_token = idx[next_idx].item()
 
                 self.event_handler(encoded, next_token, probs[next_idx],
                                    cfg_logits[next_idx])

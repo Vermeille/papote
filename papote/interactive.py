@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from typing import Optional
 import readline
 import torch
@@ -5,7 +6,7 @@ import sys
 from types import SimpleNamespace
 from colored import fg, bg, attr
 from papote.bpe import BPE
-from papote.model import Transformer, transformer_from_checkpoint
+from papote.model import Transformer, load_checkpoint, transformer_from_checkpoint
 import papote.sampler as S
 from papote.utils import OptionsBase
 
@@ -30,15 +31,15 @@ class Printer:
         if next_token is None:
             if self.print_prompt:
                 print(
-                    self.bpe.decode_text(prompt, self.separator.encode()),
+                    self.bpe.decode_text(prompt, self.separator),
                     end=self.separator,
                     flush=True,
                 )
         else:
-            color = self.colors[int(min(prob, 0.99) * len(self.colors))]
+            color = self.colors[int(min(float(prob), 0.99) * len(self.colors))]
             print(
                 fg(color)
-                + self.bpe.vocab[next_token].decode("utf-8", "ignore")
+                + self.bpe.decode_text([int(next_token)])
                 + attr("reset"),
                 end=self.separator,
                 flush=True,
@@ -69,24 +70,18 @@ def build_sampler(model, bpe, **kwargs):
 
 
 if __name__ == '__main__':
-    # Load the BPE
-    checkpoint = torch.load(sys.argv[1], map_location='cpu')
-    CTX = checkpoint['model']['_orig_mod.positional_embedding'].shape[1]
+    model, bpe = load_checkpoint(sys.argv[1])
 
-    bpe = BPE()
-    bpe.load_state_dict(checkpoint['bpe'])
-
-    # Load the model
-    model = transformer_from_checkpoint(checkpoint)
-    model.eval()
-    modelc = torch.compile(model)
-    modelc.load_state_dict(checkpoint['model'])
-    del checkpoint
-
-    opts = Options(1024)
+    opts = Options(int(model.context_size.item()))
     sampler = build_sampler(model, bpe, **opts.__dict__)
+    use_cuda = next(model.parameters()).is_cuda
+    cast = (
+        torch.autocast('cuda', dtype=torch.bfloat16)
+        if use_cuda
+        else nullcontext()
+    )
     # Sample from the model
-    with torch.inference_mode():
+    with torch.inference_mode(), cast:
         while True:
             print(opts.__dict__)
             try:
