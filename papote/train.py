@@ -11,7 +11,7 @@ from torch.utils.data import DataLoader
 from torch.nn.parallel import DistributedDataParallel as DDP
 import torchelie.callbacks as tcb
 from contextlib import nullcontext
-from papote.sampler import default_sampler
+from papote.sampler import Sampler, default_sampler
 from papote.model import make_transformer
 import papote.data_utils as data
 from papote.bpe import BPE
@@ -119,6 +119,42 @@ class LogCtxLoss:
 
     def __unpickle__(self, loss):
         self.loss = loss
+
+
+class FastOptimizerCallback(tcb.Optimizer):
+    """Drop-in ``tcb.Optimizer`` that skips no-op ``p.grad *= 1.0`` sweeps."""
+
+    def on_batch_end(self, state):
+        if (state["iters"] + 1) % self.accumulation != 0:
+            return
+        if self.scaler is not None:
+            self.scaler.unscale_(self.opt)
+        ratio = self.grad_multiplier / self.accumulation
+        if ratio != 1.0:
+            grads = [
+                p.grad.data
+                for pg in self.opt.param_groups
+                for p in pg["params"]
+                if p.grad is not None
+            ]
+            if grads:
+                torch._foreach_mul_(grads, ratio)
+        if self.centralize_grad:
+            for pg in self.opt.param_groups:
+                for p in pg["params"]:
+                    if p.grad is not None and p.dim() > 1:
+                        flat = p.grad.view(p.shape[0], -1)
+                        flat -= flat.mean(1, keepdim=True)
+        if self.clip_grad_norm is not None:
+            state["metrics"]["grad_norm"] = torch.nn.utils.clip_grad_norm_(
+                (p for pg in self.opt.param_groups for p in pg["params"]),
+                self.clip_grad_norm,
+            )
+        if self.scaler is not None:
+            self.scaler.step(self.opt)
+            self.scaler.update()
+        else:
+            self.opt.step()
 
 
 class CompositeOptimizer:
@@ -959,6 +995,7 @@ def train(
     )
     if torch.cuda.is_available():
         torch.cuda.set_device(rank)
+        torch.set_float32_matmul_precision("high")
     FULL_BS = global_batch_size
     LOCAL_BS = batch_size
     CTX = ctx
@@ -1159,14 +1196,10 @@ def train(
                 (token_loss * mask).sum()
                 / (token_bytes[y] * mask).sum().clamp_min(1)
             )
+            lpb = loss_per_byte.item()
             metrics_dict = {
-                "loss_at_pos": LogCtxLoss(
-                    (loss * mask).sum(0) / mask.sum(0).clamp_min(1)
-                ),
-                "loss_per_sentence": (loss * mask).sum(dim=1)
-                / mask.sum(dim=1).clamp_min(1),
-                "loss": loss_per_byte.item() / math.log(2),
-                "ppl": metrics.perplexity(loss_per_byte).item(),
+                "loss": lpb / math.log(2),
+                "ppl": math.exp(lpb),
             }
             if loss_fn is not None:
                 metrics_dict["pos_weight"] = LogCtxLoss(loss_fn.weight)
@@ -1179,10 +1212,11 @@ def train(
             return {}
         basem.eval()
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            outs = []
-            for _ in range(10):
-                sample = default_sampler(basem, bpe, length=CTX)
-                outs.append(sample.sample("<|SOH|>"))
+            sample = default_sampler(basem, bpe, length=min(CTX, 256))
+            if isinstance(sample, Sampler):
+                outs = sample.sample_batch(["<|SOH|>"] * 10)
+            else:
+                outs = [sample.sample("<|SOH|>") for _ in range(10)]
 
         state = {"metrics": {}}
         test_loss = 0
@@ -1235,7 +1269,7 @@ def train(
         else None,
     )
 
-    opt_cb = tcb.Optimizer(
+    opt_cb = FastOptimizerCallback(
         optimizer,
         log_lr=True,
         clip_grad_norm=clip_grad if clip_grad and clip_grad > 0 else None,

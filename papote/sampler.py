@@ -191,6 +191,7 @@ class Sampler:
         self.event_handler = event_handler
         self.prompt_processor = prompt_processor
 
+    @torch.no_grad()
     def sample(self, prompt):
         model = self.model
         bpe = self.bpe
@@ -225,6 +226,67 @@ class Sampler:
 
                 encoded.append(next_token)
             return bpe.decode_text(encoded)
+
+    @torch.no_grad()
+    def sample_batch(self, prompts: List[str]) -> List[str]:
+        """Generate continuations for multiple prompts in batched model forwards."""
+        if not prompts:
+            return []
+        if len(prompts) == 1:
+            return [self.sample(prompts[0])]
+
+        model = self.model
+        bpe = self.bpe
+        nfkc = NFKC()
+        encoded_list = [bpe.encode_text(nfkc(p)) for p in prompts]
+        # Fall back to sequential sampling if prompts start with unequal lengths.
+        if len({len(e) for e in encoded_list}) != 1:
+            return [self.sample(p) for p in prompts]
+
+        device = next(model.parameters()).device
+        ctx_len = int(self.ctx_len)
+        model.eval()
+        active = [
+            i for i, enc in enumerate(encoded_list)
+            if not self.stopping_criterion(enc)
+        ]
+        while active:
+            step_windows = []
+            for i in active:
+                encoded_list[i] = self.prompt_processor(encoded_list[i])
+                step_windows.append(encoded_list[i][-ctx_len:])
+            if len({len(w) for w in step_windows}) != 1:
+                for i in active:
+                    while not self.stopping_criterion(encoded_list[i]):
+                        encoded_list[i] = self.prompt_processor(encoded_list[i])
+                        win = torch.tensor(encoded_list[i][-ctx_len:], dtype=torch.long)
+                        logits = F.log_softmax(
+                            model(win[None].to(device), None)[0][-1].float().cpu(),
+                            dim=-1,
+                        )
+                        idx = torch.arange(logits.shape[-1])
+                        cfg_logits, idx = self.logits_policy(logits, idx, win)
+                        probs = F.softmax(cfg_logits, dim=-1)
+                        next_token = idx[torch.multinomial(probs, 1).item()].item()
+                        encoded_list[i].append(next_token)
+                break
+
+            batch = torch.tensor(step_windows, dtype=torch.long, device=device)
+            batch_logits = F.log_softmax(model(batch, None)[:, -1, :].float(), dim=-1).cpu()
+            next_active = []
+            for row_idx, i in enumerate(active):
+                win_t = torch.tensor(step_windows[row_idx], dtype=torch.long)
+                logits = batch_logits[row_idx]
+                idx = torch.arange(logits.shape[-1])
+                cfg_logits, idx = self.logits_policy(logits, idx, win_t)
+                probs = F.softmax(cfg_logits, dim=-1)
+                next_idx = torch.multinomial(probs, 1).item()
+                encoded_list[i].append(idx[next_idx].item())
+                if not self.stopping_criterion(encoded_list[i]):
+                    next_active.append(i)
+            active = next_active
+
+        return [bpe.decode_text(enc) for enc in encoded_list]
 
 
 class PromptCFG:

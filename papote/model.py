@@ -17,6 +17,14 @@ def fan_in_init(module, variance_scale=1.0):
     return module
 
 
+class RMSNorm(nn.RMSNorm):
+    """RMSNorm that preserves input dtype (e.g. bf16 under autocast) without FP32 promotion."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        w = self.weight.to(x.dtype) if self.weight is not None else None
+        return F.rms_norm(x, self.normalized_shape, w, self.eps)
+
+
 class Canon(nn.Conv1d):
     def __init__(self, dim, kernel_size=5):
         super().__init__(dim, dim, kernel_size, groups=dim, bias=False)
@@ -26,14 +34,16 @@ class Canon(nn.Conv1d):
             self.weight[:, :, -1] = 1
 
     def forward(self, x):
-        # Transpose-free causal depthwise conv (exact match to Conv1d, faster under compile)
+        # Single-pad causal depthwise conv (exact match to Conv1d, fuses cleanly under compile)
         w = self.weight.squeeze(1).to(x.dtype)  # [D, K]
+        k_size = self.kernel_size
         seq_len = x.shape[1]
-        out = x * w[:, -1]
-        for k in range(1, self.kernel_size):
-            if k >= seq_len:
-                break
-            out = out + F.pad(x[:, :-k, :], (0, 0, k, 0)) * w[:, self.kernel_size - 1 - k]
+        if k_size <= 1:
+            return x * w[:, -1]
+        xp = F.pad(x, (0, 0, k_size - 1, 0))
+        out = xp[:, k_size - 1 : k_size - 1 + seq_len] * w[:, k_size - 1]
+        for k in range(1, k_size):
+            out = out + xp[:, k_size - 1 - k : k_size - 1 - k + seq_len] * w[:, k_size - 1 - k]
         return out
 
 
@@ -385,7 +395,7 @@ class TransformerBlock(nn.Module):
         rope_base=10000.0,
     ):
         super().__init__()
-        self.layer_norm1 = nn.RMSNorm(hidden_size, elementwise_affine=True)
+        self.layer_norm1 = RMSNorm(hidden_size, elementwise_affine=True)
         self.sa = SelfAttention(
             hidden_size,
             num_heads,
@@ -396,7 +406,7 @@ class TransformerBlock(nn.Module):
             rope_base=rope_base,
         )
         self.canon_a = Canon(hidden_size, 4)
-        self.layer_norm2 = nn.RMSNorm(hidden_size, elementwise_affine=True)
+        self.layer_norm2 = RMSNorm(hidden_size, elementwise_affine=True)
         self.canon_c = Canon(hidden_size, 4)
         self.feed_forward = nn.Sequential(
             fan_in_init(nn.Linear(hidden_size, 8 * hidden_size)),
@@ -472,7 +482,7 @@ class Transformer(nn.Module):
         self.token_embedding = TokenDict(
             num_tokens, hidden_size, tied_embedding=False, unembed_init=unembed_init
         )
-        self.layer_norm_in = nn.RMSNorm(hidden_size, elementwise_affine=True)
+        self.layer_norm_in = RMSNorm(hidden_size, elementwise_affine=True)
 
         self.transformer_blocks = nn.ModuleList(
             [
@@ -549,6 +559,8 @@ class Transformer(nn.Module):
             offset = kv_cache[0][0].shape[2] if kv_cache is not None else 0
         # print(offset, len(kv_cache), kv_cache[0][0].shape if kv_cache else None, kv_cache[0][1].shape if kv_cache else None)
         outputs = self.token_embedding(input_ids, latents=None, embed=True)
+        if torch.is_autocast_enabled(outputs.device.type):
+            outputs = outputs.to(torch.get_autocast_dtype(outputs.device.type))
         outputs = self.layer_norm_in(outputs)
         # pos = self.positional_embedding[:, offset:outputs.size(1) + offset]
 
@@ -586,7 +598,29 @@ class Transformer(nn.Module):
 
         if output_ids is not None and self.chunked_ce:
             seq_len = outputs.shape[1]
-            chunk = 128
+            chunk = 512
+            if loss_fn is F.cross_entropy:
+                if seq_len <= chunk:
+                    logits_c = self.token_embedding(input_ids, outputs, embed=False)
+                    return loss_fn(
+                        logits_c.reshape(-1, logits_c.shape[-1]),
+                        output_ids.reshape(-1),
+                        reduction="none",
+                    ).view_as(output_ids)
+                losses = []
+                for s in range(0, seq_len, chunk):
+                    e = min(s + chunk, seq_len)
+                    logits_c = self.token_embedding(
+                        input_ids, outputs[:, s:e, :], embed=False
+                    )
+                    losses.append(
+                        loss_fn(
+                            logits_c.reshape(-1, logits_c.shape[-1]),
+                            output_ids[:, s:e].reshape(-1),
+                            reduction="none",
+                        ).view(outputs.shape[0], -1)
+                    )
+                return torch.cat(losses, dim=1)
             losses = []
             for s in range(0, seq_len, chunk):
                 e = min(s + chunk, seq_len)

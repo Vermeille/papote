@@ -2,6 +2,7 @@ import tqdm
 import torch
 import random
 import os
+import unicodedata
 import torch.nn.functional as F
 from torch.utils.data import IterableDataset
 import ftfy
@@ -360,5 +361,9 @@ def binary_entropy(logits, labels, reduction: str):
 
 
 class NFKC:
+    _MOJIBAKE_MARKERS = ("Ã", "â€", "Â", "\ufffd")
+
     def __call__(self, text):
-        return ftfy.fix_text(text, normalization="NFKC")
+        if any(m in text for m in self._MOJIBAKE_MARKERS):
+            return ftfy.fix_text(text, normalization="NFKC")
+        return unicodedata.normalize("NFKC", text)

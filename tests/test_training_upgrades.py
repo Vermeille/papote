@@ -6,7 +6,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from papote.model import Canon, Rotary, SelfAttention, TokenDict, Transformer
+from papote.bpe import BPE
+from papote.data_utils import NFKC
+from papote.model import Canon, RMSNorm, Rotary, SelfAttention, TokenDict, Transformer
+from papote.sampler import default_sampler
 from papote.train import (
     CompositeOptimizer,
     CosineDecayWithFloor,
@@ -204,3 +207,43 @@ def test_bf16_sdpa_and_chunked_ce_defaults():
     assert isinstance(model.transformer_blocks[0].sa, SelfAttention)
     assert model.transformer_blocks[0].sa.bf16_sdpa is True
     assert model.transformer_blocks[0].sa.rotary.cos_cached.shape == (16, 16)
+
+
+def test_rmsnorm_preserves_bf16_and_matches_nn_rmsnorm():
+    torch.manual_seed(0)
+    rn_fast = RMSNorm(32)
+    rn_ref = nn.RMSNorm(32)
+    rn_ref.load_state_dict(rn_fast.state_dict(), strict=True)
+    assert set(rn_fast.state_dict().keys()) == {"weight"}
+
+    x_bf = torch.randn(2, 8, 32, dtype=torch.bfloat16)
+    y_fast = rn_fast(x_bf)
+    y_ref = rn_ref(x_bf.float()).to(torch.bfloat16)
+    assert y_fast.dtype == torch.bfloat16
+    torch.testing.assert_close(y_fast, y_ref, rtol=1e-2, atol=1e-2)
+
+
+def test_nfkc_fast_path_and_mojibake_fallback():
+    nfkc = NFKC()
+    assert nfkc("ｔｅｓｔ café") == "test café"
+    assert nfkc("CafÃ©") == "Café"
+
+
+def test_sampler_sample_batch_returns_multiple_continuations():
+    from pathlib import Path
+
+    bpe = BPE.load(str(Path(__file__).with_name("bpe.json")))
+    model = _tiny_model(hidden_size=32, num_heads=2, num_layers=1, context_size=16)
+    model = Transformer(
+        num_tokens=len(bpe.vocab),
+        hidden_size=32,
+        num_layers=1,
+        num_heads=2,
+        head_size=16,
+        context_size=16,
+    )
+    sampler = default_sampler(model, bpe, length=8)
+    outs = sampler.sample_batch(["<|SOH|>"] * 4)
+    assert len(outs) == 4
+    assert all(isinstance(s, str) and len(s) > 0 for s in outs)
+
