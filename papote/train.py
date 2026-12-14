@@ -1,3 +1,4 @@
+from collections import deque
 import html
 import math
 import torch
@@ -205,6 +206,16 @@ class CosineDecayWithFloor:
                     + mom_frac * group["target_momentum"]
                 )
 
+    def decay_progress(self) -> float | None:
+        """Return decay progress in [0.0, 1.0] once past warmup, else None."""
+        warmup = int(self.total_iters * self.warmup_ratio)
+        if warmup > 0 and self.last_epoch < warmup:
+            return None
+        return min(
+            1.0,
+            (self.last_epoch - warmup) / max(1, self.total_iters - warmup),
+        )
+
     def step(self):
         self.last_epoch += 1
         self._apply_schedule()
@@ -331,6 +342,21 @@ class WarmupStableDecay:
                     + mom_frac * group["target_momentum"]
                 )
 
+    def decay_progress(self) -> float | None:
+        """Return decay progress in [0.0, 1.0] during decay, or None during WS."""
+        if self.phase == "ws":
+            return None
+        if self.phase == "decay":
+            return min(1.0, self.last_epoch / max(1, self.decay_iters))
+        warmup = int(self.total_iters * self.warmup_ratio)
+        decay_start = max(warmup, self.total_iters - self.decay_iters)
+        if self.last_epoch < decay_start:
+            return None
+        return min(
+            1.0,
+            (self.last_epoch - decay_start) / max(1, self.decay_iters),
+        )
+
     def step(self):
         self.last_epoch += 1
         self._apply_schedule()
@@ -387,19 +413,30 @@ def restore_training_state(
     scheduler,
     *,
     override_initial_lrs: list[float] | None = None,
+    model=None,
+    target_ctx: int | None = None,
+    rope_base: float | None = None,
 ):
     """Restore model + full optimizer state from ``resume_ckpt``.
 
     Preserves the new run's gradient accumulation / clipping config on ``opt_cb``
-    (preventing torchelie's ``AutoStateDict`` from clobbering them) and reapplies
-    the active LR schedule after optimizer state restoration so WS -> Decay keeps
-    every AdamW/Muon moment buffer intact while starting decay cleanly from peak LR.
+    (preventing torchelie's ``AutoStateDict`` from clobbering them), optionally
+    extends context length and/or applies ABF ``rope_base`` on ``model``, and
+    reapplies the active LR schedule after optimizer state restoration so
+    WS -> Decay keeps every AdamW/Muon moment buffer intact while starting decay
+    cleanly from peak LR.
     """
     keep_accum = opt_cb.accumulation
     keep_grad_mul = opt_cb.grad_multiplier
     keep_clip = opt_cb.clip_grad_norm
 
     recipe.load_state_dict(resume_ckpt)
+
+    if model is not None and (target_ctx is not None or rope_base is not None):
+        prior_ctx = int(model.context_size.item()) if hasattr(model, "context_size") else None
+        eff_ctx = int(target_ctx) if target_ctx is not None else prior_ctx
+        if eff_ctx is not None and hasattr(model, "extend_context"):
+            model.extend_context(eff_ctx, rope_base=rope_base)
 
     opt_cb.accumulation = keep_accum
     opt_cb.grad_multiplier = keep_grad_mul
@@ -425,8 +462,301 @@ def restore_training_state(
         scheduler._apply_schedule()
 
 
+def parse_difficulty_band(spec: str | tuple[float, float]) -> tuple[float, float]:
+    """Parse a percentile band like ``'0.40,0.80'`` into ``(lo, hi)`` in ``[0, 1]``."""
+    if isinstance(spec, (tuple, list)):
+        if len(spec) != 2:
+            raise ValueError(f"Expected 2-element band, got {spec!r}")
+        lo, hi = float(spec[0]), float(spec[1])
+    else:
+        parts = [p.strip() for p in str(spec).split(",")]
+        if len(parts) != 2:
+            raise ValueError(
+                f"Expected difficulty band 'lo,hi' (e.g. '0.40,0.80'), got {spec!r}"
+            )
+        lo, hi = float(parts[0]), float(parts[1])
+    if not (0.0 <= lo < hi <= 1.0):
+        raise ValueError(f"Expected 0.0 <= lo < hi <= 1.0, got ({lo}, {hi})")
+    return (lo, hi)
+
+
+class DifficultyCurriculumLoader:
+    """Online self-scored hard-to-easy (h2e) difficulty curriculum wrapper for DataLoader.
+
+    Outside decay (when ``scheduler.decay_progress() is None``), passes batches straight
+    through with zero extra forward passes. During decay:
+      - First half (``progress < split``): keeps chunks whose self-scored BPB falls in
+        ``hard_band`` (default ``p40-p80``) to concentrate high-LR learning on rich prose.
+      - Second half (``progress >= split``): keeps chunks in ``easy_band`` (default
+        ``p10-p40``) to polish and sharpen the model on clean simple prose while dropping
+        both trivial boilerplate (``< p10``) and noisy/corrupt outliers (``> p80``).
+
+    Quantile thresholds are estimated online from a rolling ring buffer of unfiltered
+    candidate chunk BPBs scored in ``torch.no_grad()`` (zero extra VRAM, works on any
+    streaming corpus and with DDP).
+    """
+
+    def __init__(
+        self,
+        loader,
+        model,
+        exp,
+        token_bytes: torch.Tensor,
+        scheduler,
+        device: torch.device,
+        *,
+        mode: str = "h2e",
+        hard_band: tuple[float, float] = (0.40, 0.80),
+        easy_band: tuple[float, float] = (0.10, 0.40),
+        split: float = 0.5,
+        window: int = 4096,
+        min_history: int = 256,
+        dedup_window: int = 65536,
+        synchronize_ddp: bool = True,
+        log_transitions: bool = True,
+    ):
+        if mode != "h2e":
+            raise ValueError(f"Unknown decay curriculum mode {mode!r}; expected 'h2e'")
+        self.hard_band = parse_difficulty_band(hard_band)
+        self.easy_band = parse_difficulty_band(easy_band)
+        if not (0.0 < float(split) < 1.0):
+            raise ValueError(f"Expected 0.0 < split < 1.0, got {split!r}")
+        self.loader = loader
+        self.model = model
+        self.exp = exp
+        self.token_bytes = token_bytes
+        self.scheduler = scheduler
+        self.device = device
+        self.mode = mode
+        self.split = float(split)
+        self.window = max(16, int(window))
+        self.min_history = max(1, min(int(min_history), self.window))
+        self.dedup_window = max(0, int(dedup_window))
+        self.synchronize_ddp = bool(synchronize_ddp)
+        self.log_transitions = bool(log_transitions)
+
+        self._history: deque[float] = deque(maxlen=self.window)
+        self._active_phase: str | None = None
+        self.candidates_seen: int = 0
+        self.accepted_seen: int = 0
+        self.last_cutoffs: tuple[float, float] | None = None
+
+    @property
+    def sampler(self):
+        return getattr(self.loader, "sampler", None)
+
+    def __getattr__(self, name: str):
+        return getattr(self.loader, name)
+
+    def active_band(self) -> tuple[str, tuple[float, float]] | None:
+        progress = self.scheduler.decay_progress()
+        if progress is None:
+            return None
+        if progress < self.split:
+            return ("hard", self.hard_band)
+        return ("easy", self.easy_band)
+
+    def _quantiles(self, band: tuple[float, float]) -> tuple[float, float]:
+        vals = torch.tensor(list(self._history), dtype=torch.float32)
+        lo_q = float(torch.quantile(vals, band[0]).item())
+        hi_q = float(torch.quantile(vals, band[1]).item())
+        self.last_cutoffs = (lo_q, hi_q)
+        return lo_q, hi_q
+
+    @torch.no_grad()
+    def _score_batch_bpb(self, batch) -> torch.Tensor:
+        x, y = self.exp.prepare_batch(batch)
+        x_dev = x.to(self.device, non_blocking=True)
+        y_dev = y.to(self.device, non_blocking=True)
+        was_training = self.model.training
+        self.model.eval()
+        try:
+            cast = (
+                torch.autocast("cuda", dtype=torch.bfloat16)
+                if self.device.type == "cuda"
+                else nullcontext()
+            )
+            with cast:
+                token_loss = self.model(
+                    self.exp.model_inputs(x_dev), output_ids=y_dev
+                ).float()
+            mask = self.exp.loss_mask(x_dev, y_dev)
+            nbytes = (self.token_bytes[y_dev] * mask).sum(dim=1)
+            nats = (token_loss * mask).sum(dim=1)
+            bpbs = nats / nbytes.clamp_min(1.0) / math.log(2.0)
+            bpbs = torch.where(nbytes > 0, bpbs, torch.full_like(bpbs, float("nan")))
+            return bpbs.cpu()
+        finally:
+            if was_training:
+                self.model.train()
+
+    @staticmethod
+    def _slice_sample(batch, idx: int):
+        if isinstance(batch, tuple):
+            return tuple(t[idx] for t in batch)
+        if isinstance(batch, list):
+            return [t[idx] for t in batch]
+        return batch[idx]
+
+    @staticmethod
+    def _stack_samples(samples: list):
+        first = samples[0]
+        if isinstance(first, tuple):
+            return tuple(
+                torch.stack([s[k] for s in samples], dim=0) for k in range(len(first))
+            )
+        if isinstance(first, list):
+            return [
+                torch.stack([s[k] for s in samples], dim=0) for k in range(len(first))
+            ]
+        return torch.stack(samples, dim=0)
+
+    @staticmethod
+    def _batch_size(batch) -> int:
+        return len(batch[0]) if isinstance(batch, (tuple, list)) else len(batch)
+
+    @staticmethod
+    def _prefix_key(batch, idx: int) -> bytes:
+        seq = batch[0][idx] if isinstance(batch, (tuple, list)) else batch[idx]
+        return seq[: min(16, seq.shape[-1])].detach().cpu().contiguous().numpy().tobytes()
+
+    def _raw_iter(self):
+        raw_it = iter(self.loader)
+        accepted: deque = deque()
+        warmup_batches: deque = deque()
+        dedup_ring: deque[bytes] = deque()
+        dedup_set: set[bytes] = set()
+        target_bs: int | None = None
+
+        def check_dedup(batch, idx: int) -> bool:
+            if self.dedup_window <= 0:
+                return True
+            key = self._prefix_key(batch, idx)
+            if key in dedup_set:
+                return False
+            if len(dedup_ring) >= self.dedup_window:
+                old = dedup_ring.popleft()
+                dedup_set.discard(old)
+            dedup_ring.append(key)
+            dedup_set.add(key)
+            return True
+
+        def ingest_scored_batch(batch, bpbs: torch.Tensor, lo_q: float, hi_q: float):
+            for i in range(len(bpbs)):
+                score = float(bpbs[i].item())
+                self.candidates_seen += 1
+                if not math.isfinite(score):
+                    continue
+                if lo_q <= score <= hi_q and check_dedup(batch, i):
+                    accepted.append(self._slice_sample(batch, i))
+                    self.accepted_seen += 1
+
+        while True:
+            active = self.active_band()
+            if active is None:
+                if self._active_phase is not None:
+                    accepted.clear()
+                    self._active_phase = None
+                try:
+                    yield next(raw_it)
+                except StopIteration:
+                    return
+                continue
+
+            phase_name, band = active
+            if phase_name != self._active_phase:
+                accepted.clear()
+                self._active_phase = phase_name
+                if self.log_transitions and len(self._history) >= self.min_history:
+                    lo_q, hi_q = self._quantiles(band)
+                    print(
+                        f"[DecayCurriculum] phase={phase_name} "
+                        f"band=p{int(round(band[0] * 100))}-p{int(round(band[1] * 100))} "
+                        f"(BPB [{lo_q:.3f}, {hi_q:.3f}], history={len(self._history)})",
+                        flush=True,
+                    )
+
+            # Warm up quantile ring buffer once at decay entry without discarding batches
+            announced_after_warmup = len(self._history) >= self.min_history
+            while len(self._history) < self.min_history:
+                try:
+                    cand = next(raw_it)
+                except StopIteration:
+                    break
+                if target_bs is None:
+                    target_bs = self._batch_size(cand)
+                bpbs = self._score_batch_bpb(cand)
+                for s in bpbs.tolist():
+                    if math.isfinite(s):
+                        self._history.append(s)
+                warmup_batches.append((cand, bpbs))
+
+            if not self._history:
+                return
+
+            lo_q, hi_q = self._quantiles(band)
+            if self.log_transitions and not announced_after_warmup:
+                print(
+                    f"[DecayCurriculum] phase={phase_name} "
+                    f"band=p{int(round(band[0] * 100))}-p{int(round(band[1] * 100))} "
+                    f"(BPB [{lo_q:.3f}, {hi_q:.3f}], history={len(self._history)})",
+                    flush=True,
+                )
+
+            while warmup_batches:
+                cand, bpbs = warmup_batches.popleft()
+                ingest_scored_batch(cand, bpbs, lo_q, hi_q)
+
+            while target_bs is None or len(accepted) < target_bs:
+                try:
+                    cand = next(raw_it)
+                except StopIteration:
+                    return
+                if target_bs is None:
+                    target_bs = self._batch_size(cand)
+                bpbs = self._score_batch_bpb(cand)
+                for s in bpbs.tolist():
+                    if math.isfinite(s):
+                        self._history.append(s)
+                lo_q, hi_q = self._quantiles(band)
+                ingest_scored_batch(cand, bpbs, lo_q, hi_q)
+
+            emit = [accepted.popleft() for _ in range(target_bs)]
+            yield self._stack_samples(emit)
+
+    def __iter__(self):
+        batches = self._raw_iter()
+        dist = torch.distributed
+        if (
+            not self.synchronize_ddp
+            or not dist.is_available()
+            or not dist.is_initialized()
+            or dist.get_world_size() == 1
+        ):
+            yield from batches
+            return
+
+        sync_device = (
+            torch.device("cuda", torch.cuda.current_device())
+            if dist.get_backend() == "nccl"
+            else torch.device("cpu")
+        )
+        exhausted = object()
+        while True:
+            batch = next(batches, exhausted)
+            has_batch = torch.tensor(batch is not exhausted, device=sync_device)
+            dist.all_reduce(has_batch, op=dist.ReduceOp.MIN)
+            if not has_batch.item():
+                return
+            yield batch
+
+
 def _is_input_embedding(name: str, p: torch.Tensor) -> bool:
     return p.ndim == 2 and "embedding" in name and "unembed" not in name
+
+
+def _is_unembedding(name: str, p: torch.Tensor) -> bool:
+    return p.ndim == 2 and ("unembed" in name or "lm_head" in name)
 
 
 def _default_embed_lr(embed_params: list[torch.Tensor]) -> float:
@@ -461,7 +791,9 @@ def build_optimizer(
     lr: float | None = None,
     optimizer_name: str = "muon",
     muon_lr: float | None = None,
+    muon_weight_decay: float | None = None,
     embed_lr: float | None = None,
+    unembed_lr: float | None = None,
     weight_decay: float = 0.1,
     use_cuda: bool = False,
 ):
@@ -479,16 +811,19 @@ def build_optimizer(
         and hasattr(torch.optim, "Muon")
     )
     if use_muon:
-        muon_params, adam_decay, adam_nodecay, embed_params = [], [], [], []
+        muon_params, adam_decay, adam_nodecay, embed_params, unembed_params = [], [], [], [], []
         for name, p in basem.named_parameters():
             if not p.requires_grad:
                 continue
             if _is_input_embedding(name, p):
                 embed_params.append(p)
+            elif _is_unembedding(name, p):
+                unembed_params.append(p)
             elif (
                 p.ndim == 2
                 and "embedding" not in name
                 and "unembed" not in name
+                and "lm_head" not in name
                 and min(p.shape) >= 32
             ):
                 muon_params.append(p)
@@ -507,6 +842,11 @@ def build_optimizer(
                 adam_groups.append(
                     {"params": adam_nodecay, "lr": eff_lr, "weight_decay": 0.0}
                 )
+            if unembed_params:
+                elr_unemb = eff_lr if unembed_lr is None else float(unembed_lr)
+                adam_groups.append(
+                    {"params": unembed_params, "lr": elr_unemb, "weight_decay": 0.0}
+                )
             if embed_params:
                 elr_emb = (
                     float(embed_lr)
@@ -522,12 +862,17 @@ def build_optimizer(
                     p.is_cuda for g in adam_groups for p in g["params"]
                 )
                 opts.append(AdamW(adam_groups, betas=(0.9, 0.95), fused=fused_adam))
+            eff_muon_wd = (
+                float(muon_weight_decay)
+                if muon_weight_decay is not None
+                else float(weight_decay) * (eff_lr / max(eff_muon_lr, 1e-12))
+            )
             opts.append(
                 torch.optim.Muon(
                     muon_params,
                     lr=eff_muon_lr,
                     momentum=0.95,
-                    weight_decay=weight_decay,
+                    weight_decay=eff_muon_wd,
                     adjust_lr_fn="original",
                 )
             )
@@ -538,10 +883,15 @@ def build_optimizer(
         for name, p in basem.named_parameters()
         if p.requires_grad and _is_input_embedding(name, p)
     ]
-    embed_ids = {id(p) for p in embed_params}
+    unembed_params = [
+        p
+        for name, p in basem.named_parameters()
+        if p.requires_grad and _is_unembedding(name, p) and not _is_input_embedding(name, p)
+    ]
+    special_ids = {id(p) for p in embed_params} | {id(p) for p in unembed_params}
     adam_groups = []
     for (decayable, _fan_in), params in basem.mu_parametrization().items():
-        filtered = [p for p in params if id(p) not in embed_ids]
+        filtered = [p for p in params if id(p) not in special_ids]
         if filtered:
             adam_groups.append(
                 {
@@ -550,6 +900,11 @@ def build_optimizer(
                     "weight_decay": weight_decay if decayable else 0.0,
                 }
             )
+    if unembed_params:
+        elr_unemb = eff_lr if unembed_lr is None else float(unembed_lr)
+        adam_groups.append(
+            {"params": unembed_params, "lr": elr_unemb, "weight_decay": 0.0}
+        )
     if embed_params:
         elr_emb = (
             float(embed_lr)
@@ -580,6 +935,7 @@ def train(
     experiment="base",
     max_steps=100,
     ctx=512,
+    rope_base=None,
     test_dir="./test",
     output_dir=None,
     resume=None,
@@ -593,6 +949,10 @@ def train(
     decay_iters=None,
     decay_shape="cosine",
     warmup_ratio=0.01,
+    decay_curriculum="none",
+    curriculum_hard_band="0.40,0.80",
+    curriculum_easy_band="0.10,0.40",
+    curriculum_split=0.5,
 ):
     device = (
         torch.device("cuda", rank) if torch.cuda.is_available() else torch.device("cpu")
@@ -627,7 +987,13 @@ def train(
     bpe = exp.bpe
     token_bytes = torch.tensor(bpe.token_byte_lengths(), device=device)
 
-    basem = make_transformer(model_size, len(bpe.vocab), CTX).to(device)
+    make_kwargs = {"rope_base": float(rope_base)} if rope_base is not None else {}
+    basem = make_transformer(
+        model_size,
+        len(bpe.vocab),
+        CTX,
+        **make_kwargs,
+    ).to(device)
 
     print(basem.num_parameters() / 1e6, "M params")
     print(
@@ -654,6 +1020,13 @@ def train(
                 "Use --resume <ws_ckpt.pth> to preserve AdamW/Muon optimizer buffers."
             )
         tch.utils.load_state_dict_forgiving(m, checkpoint["model"], fit_dst_size=True)
+        prior_ctx = int(basem.context_size.item())
+        basem.extend_context(CTX, rope_base=rope_base)
+        if prior_ctx != CTX or rope_base is not None:
+            print(
+                f"Configured pretrained model for ctx={CTX} "
+                f"(prior ctx={prior_ctx}, rope_base={rope_base or 'preserved'})"
+            )
     print(m)
     sampler = data.ChunkSampler(
         datapath,
@@ -677,16 +1050,6 @@ def train(
         random.shuffle(sampler.files)
         test_sampler.files = sampler.files[:10]
         sampler.files = sampler.files[10:]
-
-    train_loader = data.SynchronizedDataLoader(
-        sampler,
-        LOCAL_BS,
-        num_workers=4,
-        drop_last=True,
-        pin_memory=True,
-        prefetch_factor=4,
-        persistent_workers=True,
-    )
 
     test_loader = DataLoader(test_sampler, LOCAL_BS)
 
@@ -721,6 +1084,56 @@ def train(
         weight_decay=0.1,
         use_cuda=torch.cuda.is_available(),
     )
+
+    explicit_lr_override = (
+        lr is not None or muon_lr is not None or embed_lr is not None
+    )
+    initial_lrs_before_sched = [float(g["lr"]) for g in optimizer.param_groups]
+    scheduler = build_scheduler(
+        optimizer,
+        schedule=schedule,
+        total_iters=num_iters,
+        phase=phase,
+        warmup_ratio=warmup_ratio if pretrained is None else 0.0,
+        min_lr_ratio=min_lr_ratio,
+        decay_iters=decay_iters,
+        decay_shape=decay_shape,
+    )
+
+    if decay_curriculum != "none":
+        raw_train_loader = DataLoader(
+            sampler,
+            LOCAL_BS,
+            num_workers=4,
+            drop_last=True,
+            pin_memory=True,
+            prefetch_factor=4,
+            persistent_workers=True,
+        )
+        train_loader = DifficultyCurriculumLoader(
+            raw_train_loader,
+            basem,
+            exp,
+            token_bytes,
+            scheduler,
+            device,
+            mode=decay_curriculum,
+            hard_band=parse_difficulty_band(curriculum_hard_band),
+            easy_band=parse_difficulty_band(curriculum_easy_band),
+            split=curriculum_split,
+            synchronize_ddp=True,
+            log_transitions=(rank == 0),
+        )
+    else:
+        train_loader = data.SynchronizedDataLoader(
+            sampler,
+            LOCAL_BS,
+            num_workers=4,
+            drop_last=True,
+            pin_memory=True,
+            prefetch_factor=4,
+            persistent_workers=True,
+        )
 
     loss_fn = exp.loss_weighting()
 
@@ -821,20 +1234,6 @@ def train(
         if rank == 0 and torch.cuda.is_available()
         else None,
     )
-    explicit_lr_override = (
-        lr is not None or muon_lr is not None or embed_lr is not None
-    )
-    initial_lrs_before_sched = [float(g["lr"]) for g in optimizer.param_groups]
-    scheduler = build_scheduler(
-        optimizer,
-        schedule=schedule,
-        total_iters=num_iters,
-        phase=phase,
-        warmup_ratio=warmup_ratio if pretrained is None else 0.0,
-        min_lr_ratio=min_lr_ratio,
-        decay_iters=decay_iters,
-        decay_shape=decay_shape,
-    )
 
     opt_cb = tcb.Optimizer(
         optimizer,
@@ -877,6 +1276,12 @@ def train(
     try:
         recipe.to(device)
         if resume_ckpt is not None:
+            ckpt_model_sd = resume_ckpt.get("model", {})
+            ctx_key = next(
+                (k for k in ckpt_model_sd if k == "context_size" or k.endswith(".context_size")),
+                None,
+            )
+            prior_ctx = int(ckpt_model_sd[ctx_key]) if ctx_key is not None else CTX
             restore_training_state(
                 recipe,
                 resume_ckpt,
@@ -885,7 +1290,15 @@ def train(
                 override_initial_lrs=(
                     initial_lrs_before_sched if explicit_lr_override else None
                 ),
+                model=basem,
+                target_ctx=CTX,
+                rope_base=rope_base,
             )
+            if prior_ctx != CTX or rope_base is not None:
+                print(
+                    f"Extended context on resume: ctx={prior_ctx} -> {CTX} "
+                    f"(rope_base={rope_base if rope_base is not None else 'preserved'})"
+                )
             resumed_iters = int(
                 resume_ckpt.get("callbacks", {}).get("state", {}).get("iters", 0)
             )
@@ -959,6 +1372,28 @@ if __name__ == "__main__":
         help="Warmup fraction of total_iters (default: 0.01)",
     )
     parser.add_argument(
+        "--decay-curriculum",
+        default="none",
+        choices=["none", "h2e"],
+        help="Online self-scored difficulty curriculum during decay ('h2e': hard_band -> easy_band)",
+    )
+    parser.add_argument(
+        "--curriculum-hard-band",
+        default="0.40,0.80",
+        help="BPB percentile band for first half of h2e decay (default: '0.40,0.80')",
+    )
+    parser.add_argument(
+        "--curriculum-easy-band",
+        default="0.10,0.40",
+        help="BPB percentile band for second half of h2e decay (default: '0.10,0.40')",
+    )
+    parser.add_argument(
+        "--curriculum-split",
+        type=float,
+        default=0.5,
+        help="Decay progress fraction where h2e switches from hard_band to easy_band (default: 0.5)",
+    )
+    parser.add_argument(
         "--output-dir",
         default=None,
         help="Checkpoint output directory (default: model_<model>)",
@@ -977,6 +1412,12 @@ if __name__ == "__main__":
     parser.add_argument("--experiment", default="base", choices=EXPERIMENTS.keys())
     parser.add_argument("--max-steps", type=int, default=100)
     parser.add_argument("--ctx", type=int, default=512)
+    parser.add_argument(
+        "--rope-base",
+        type=float,
+        default=None,
+        help="RoPE base frequency theta (default: 10000 from scratch, preserve checkpoint on --resume; e.g. 50000 for ABF context extension to ctx=2048)",
+    )
     parser.add_argument("--test-dir")
     args = parser.parse_args()
 
@@ -995,6 +1436,7 @@ if __name__ == "__main__":
         experiment=args.experiment,
         max_steps=args.max_steps,
         ctx=args.ctx,
+        rope_base=args.rope_base,
         test_dir=args.test_dir,
         output_dir=args.output_dir,
         resume=args.resume,
@@ -1008,6 +1450,10 @@ if __name__ == "__main__":
         decay_iters=args.decay_iters,
         decay_shape=args.decay_shape,
         warmup_ratio=args.warmup_ratio,
+        decay_curriculum=args.decay_curriculum,
+        curriculum_hard_band=args.curriculum_hard_band,
+        curriculum_easy_band=args.curriculum_easy_band,
+        curriculum_split=args.curriculum_split,
     )
 
     if torch.cuda.is_available():

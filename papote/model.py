@@ -98,18 +98,59 @@ class Rotary(torch.nn.Module):
     def __init__(self, dim, base=10000, max_seq_len=None):
         super().__init__()
         self.dim = dim
-        self.base = base
-        inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2).float() / dim))
+        self.base = float(base)
+        self.max_seq_len = int(max_seq_len) if max_seq_len is not None and max_seq_len > 0 else None
+        inv_freq = self._compute_inv_freq(self.dim, self.base)
         self.register_buffer("inv_freq", inv_freq)
+        self.register_buffer("cos_cached", None, persistent=False)
+        self.register_buffer("sin_cached", None, persistent=False)
+        self._rebuild_cache(self.max_seq_len)
+        self.register_load_state_dict_post_hook(self._on_load_state_dict)
+
+    @staticmethod
+    def _compute_inv_freq(dim: int, base: float, device=None, dtype=torch.float32) -> torch.Tensor:
+        return 1.0 / (float(base) ** (torch.arange(0, dim, 2, device=device, dtype=dtype) / dim))
+
+    def _rebuild_cache(self, max_seq_len: int | None):
         if max_seq_len is not None and max_seq_len > 0:
-            t = torch.arange(int(max_seq_len), dtype=inv_freq.dtype)
-            freqs = torch.einsum("i,j->ij", t, inv_freq)
+            self.max_seq_len = int(max_seq_len)
+            t = torch.arange(self.max_seq_len, device=self.inv_freq.device, dtype=self.inv_freq.dtype)
+            freqs = torch.einsum("i,j->ij", t, self.inv_freq)
             emb = torch.cat((freqs, freqs), dim=-1)
-            self.register_buffer("cos_cached", emb.cos(), persistent=False)
-            self.register_buffer("sin_cached", emb.sin(), persistent=False)
+            self.cos_cached = emb.cos()
+            self.sin_cached = emb.sin()
         else:
-            self.register_buffer("cos_cached", None, persistent=False)
-            self.register_buffer("sin_cached", None, persistent=False)
+            self.max_seq_len = None
+            self.cos_cached = None
+            self.sin_cached = None
+
+    def _sync_base_from_inv_freq(self):
+        if self.inv_freq.numel() >= 2:
+            f1 = float(self.inv_freq[1].item())
+            if f1 > 0.0:
+                self.base = float(round(f1 ** (-self.dim / 2.0), 4))
+
+    def configure_context(self, max_seq_len: int | None = None, base: float | None = None):
+        """Update RoPE base (ABF) and/or preallocated sequence cache length in place."""
+        if base is not None:
+            if float(base) <= 0:
+                raise ValueError(f"Expected rope_base > 0, got {base!r}")
+            self.base = float(base)
+            new_inv = self._compute_inv_freq(
+                self.dim, self.base, device=self.inv_freq.device, dtype=self.inv_freq.dtype
+            )
+            self.inv_freq.copy_(new_inv)
+        else:
+            self._sync_base_from_inv_freq()
+        target_len = self.max_seq_len if max_seq_len is None else int(max_seq_len)
+        self._rebuild_cache(target_len)
+        self._cache.clear()
+
+    @staticmethod
+    def _on_load_state_dict(module, _incompatible_keys):
+        module._sync_base_from_inv_freq()
+        module._rebuild_cache(module.max_seq_len)
+        module._cache.clear()
 
     def _cache_key(self, device):
         return (self.dim, self.base, device)
@@ -233,6 +274,7 @@ class SelfAttention(nn.Module):
         rotary=True,
         bf16_sdpa=True,
         max_seq_len=None,
+        rope_base=10000.0,
     ):
         super().__init__()
         self.num_heads = num_heads
@@ -243,7 +285,9 @@ class SelfAttention(nn.Module):
             nn.Linear(head_size * num_heads, hidden_size, bias=False), 0
         )
         self.rotary = (
-            Rotary(head_size, max_seq_len=max_seq_len) if rotary else NoRotary()
+            Rotary(head_size, base=rope_base, max_seq_len=max_seq_len)
+            if rotary
+            else NoRotary()
         )
 
     def forward(self, x, kv_cache=None, positions=None):
@@ -338,6 +382,7 @@ class TransformerBlock(nn.Module):
         rotary=True,
         bf16_sdpa=True,
         max_seq_len=None,
+        rope_base=10000.0,
     ):
         super().__init__()
         self.layer_norm1 = nn.RMSNorm(hidden_size, elementwise_affine=True)
@@ -348,6 +393,7 @@ class TransformerBlock(nn.Module):
             rotary=rotary,
             bf16_sdpa=bf16_sdpa,
             max_seq_len=max_seq_len,
+            rope_base=rope_base,
         )
         self.canon_a = Canon(hidden_size, 4)
         self.layer_norm2 = nn.RMSNorm(hidden_size, elementwise_affine=True)
@@ -416,6 +462,7 @@ class Transformer(nn.Module):
         bf16_sdpa: bool = True,
         chunked_ce: bool = True,
         unembed_init: str = "zero",
+        rope_base: float = 10000.0,
     ):
         super().__init__()
         self.register_buffer("context_size", torch.tensor(context_size))
@@ -436,10 +483,21 @@ class Transformer(nn.Module):
                     rotary=rotary,
                     bf16_sdpa=bf16_sdpa,
                     max_seq_len=context_size,
+                    rope_base=rope_base,
                 )
                 for _ in range(num_layers)
             ]
         )
+
+    def extend_context(self, context_size: int, rope_base: float | None = None):
+        """Extend context length and optionally adjust RoPE base frequency (ABF) in place."""
+        new_ctx = int(context_size)
+        if new_ctx <= 0:
+            raise ValueError(f"Expected context_size > 0, got {context_size!r}")
+        self.context_size.fill_(new_ctx)
+        for mod in self.modules():
+            if isinstance(mod, Rotary):
+                mod.configure_context(max_seq_len=new_ctx, base=rope_base)
 
     def check_params(self):
         from collections import Counter
@@ -562,7 +620,12 @@ class Transformer(nn.Module):
         params = defaultdict(list)
         for name, p in self.named_parameters():
             # if 'unembed' in name: continue
-            decayable = not (len(p.size()) == 1 or "embedding" in name)
+            decayable = not (
+                len(p.size()) == 1
+                or "embedding" in name
+                or "unembed" in name
+                or "lm_head" in name
+            )
             if len(p.size()) >= 2:
                 size_in = (
                     1 if "embedding" in name else 2
@@ -592,8 +655,10 @@ def transformer_from_checkpoint(checkpoint):
         k for k in state.keys() if k.endswith("token_embedding.token_embedding.weight")
     )
     vocab_size = state[token_emb_key].shape[0]
-    context_len = int(state.get("context_size", torch.tensor(512)))
-    rotary = bool(state.get("rotary_flag", torch.tensor(True)).item())
+    ctx_key = next((k for k in state.keys() if k == "context_size" or k.endswith(".context_size")), None)
+    rot_key = next((k for k in state.keys() if k == "rotary_flag" or k.endswith(".rotary_flag")), None)
+    context_len = int(state[ctx_key]) if ctx_key is not None else 512
+    rotary = bool(state[rot_key].item()) if rot_key is not None else True
     return make_transformer(
         checkpoint["model_type"],
         vocab_size,

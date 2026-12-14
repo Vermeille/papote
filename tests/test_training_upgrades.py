@@ -99,6 +99,38 @@ def test_embed_lr_and_width_scaled_defaults():
     assert default_muon_lr_for_width(512) < default_muon_lr_for_width(256)
 
 
+def test_unembed_no_weight_decay_and_optional_lr():
+    model = _tiny_model(hidden_size=64, num_heads=2, num_layers=1)
+    unemb_p = model.token_embedding.unembed.weight
+
+    opt = build_optimizer(model, lr=2e-3, optimizer_name="adamw", use_cuda=False)
+    unemb_groups = [g for g in opt.param_groups if any(p is unemb_p for p in g["params"])]
+    assert len(unemb_groups) == 1
+    assert unemb_groups[0]["weight_decay"] == 0.0
+    assert unemb_groups[0]["lr"] == pytest.approx(2e-3, rel=1e-6)
+
+    opt_custom = build_optimizer(
+        model, lr=2e-3, unembed_lr=5e-3, optimizer_name="adamw", use_cuda=False
+    )
+    unemb_groups = [g for g in opt_custom.param_groups if any(p is unemb_p for p in g["params"])]
+    assert len(unemb_groups) == 1
+    assert unemb_groups[0]["weight_decay"] == 0.0
+    assert unemb_groups[0]["lr"] == pytest.approx(5e-3, rel=1e-6)
+
+    if torch.cuda.is_available() and hasattr(torch.optim, "Muon"):
+        model_cuda = _tiny_model(hidden_size=64, num_heads=2, num_layers=2).cuda()
+        unemb_cuda = model_cuda.token_embedding.unembed.weight
+        opt_muon = build_optimizer(
+            model_cuda, lr=2e-3, unembed_lr=4e-3, optimizer_name="muon", use_cuda=True
+        )
+        adam_opt, muon_opt = opt_muon.optimizers
+        assert not any(p is unemb_cuda for g in muon_opt.param_groups for p in g["params"])
+        ug = [g for g in adam_opt.param_groups if any(p is unemb_cuda for p in g["params"])]
+        assert len(ug) == 1
+        assert ug[0]["weight_decay"] == 0.0
+        assert ug[0]["lr"] == pytest.approx(4e-3, rel=1e-6)
+
+
 @pytest.mark.skipif(
     not (torch.cuda.is_available() and hasattr(torch.optim, "Muon")),
     reason="CUDA Muon unavailable",
@@ -111,6 +143,17 @@ def test_muon_original_adjust_and_fused_adamw_on_cuda():
     assert adam_opt.defaults.get("fused") is True
     assert muon_opt.defaults.get("adjust_lr_fn") == "original"
     assert muon_opt.param_groups[0]["lr"] == pytest.approx(default_muon_lr_for_width(64), rel=1e-6)
+    expected_muon_wd = 0.1 * (default_lr_for_width(64) / default_muon_lr_for_width(64))
+    assert muon_opt.param_groups[0]["weight_decay"] == pytest.approx(expected_muon_wd, rel=1e-6)
+    assert (
+        muon_opt.param_groups[0]["lr"] * muon_opt.param_groups[0]["weight_decay"]
+        == pytest.approx(default_lr_for_width(64) * 0.1, rel=1e-6)
+    )
+
+    opt_custom_wd = build_optimizer(
+        model, lr=None, optimizer_name="muon", muon_weight_decay=0.01, use_cuda=True
+    )
+    assert opt_custom_wd.optimizers[1].param_groups[0]["weight_decay"] == pytest.approx(0.01, rel=1e-6)
 
     # AdamW fallback on CUDA should also use fused=True
     opt_adam = build_optimizer(model, lr=None, optimizer_name="adamw", use_cuda=True)
