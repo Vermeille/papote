@@ -77,15 +77,16 @@ width-scaled learning rates, LR-scaled Muon weight decay (matching AdamW's
 effective per-step decay), and zero weight decay on input embeddings,
 unembedding (`lm_head`), and 1D norm/bias parameters.
 
-### Recommended: Two-Phase WSD + `h2e` Decay Curriculum + Context Extension
+### Recommended: WSD + SWA + Half-LR `h2e` Decay + Context Extension
 
-Warmup-Stable-Decay (WSD) lets you pretrain quickly at short context (`ctx=512`)
-and then extend context length (`512 -> 2048` with ABF RoPE `--rope-base 50000`)
-and sharpen prose quality during decay using the online **hard-to-easy (`h2e`)**
-difficulty curriculum (`p40-p80` in the first half of decay to concentrate
-high-LR learning on rich text, then `p10-p40` in the second half to polish and
-sharpen on clean prose while dropping both boilerplate `< p10` and noisy
-outliers `> p80`):
+Warmup-Stable-Decay (WSD) lets you pretrain quickly at short context (`ctx=512`),
+average the rolling WS checkpoints with **SWA** (`papote.swa`) to cancel peak-LR
+oscillation, and then extend context length (`512 -> 2048` with ABF RoPE
+`--rope-base 50000`) while sharpening prose quality during decay using the online
+**hard-to-easy (`h2e`)** difficulty curriculum (`p40-p80` in the first half of
+decay to concentrate learning on rich text, then `p10-p40` in the second half to
+polish on clean prose while dropping both boilerplate `< p10` and noisy outliers
+`> p80`):
 
 ```bash
 # Phase 1: Warmup + Stable pretraining at ctx=512
@@ -100,24 +101,54 @@ uv run python -m papote.train \
     --phase ws \
     --output-dir model_ws
 
-# Phase 2: Decay with 4x context extension (ABF RoPE 50k) + online h2e curriculum
-# Uses --resume to preserve full AdamW/Muon optimizer moment buffers.
+# Phase 1.5: SWA over the rolling WS checkpoints (cancels peak-LR noise for free)
+# Default --mode v_only zeroes stale first moments (exp_avg / momentum_buffer)
+# while preserving AdamW exp_avg_sq (v_t) for clean --resume decay.
+uv run python -m papote.swa model_ws/ -o model_ws/swa.pth
+
+# Phase 2: Decay from SWA at ~0.5x peak LR + 4x context extension (ABF RoPE 50k) + h2e
+# Lowering the starting decay LR (~0.5x peak) avoids re-heating the SWA basin.
 uv run python -m papote.train \
     --model fim-xs \
-    --resume model_ws/ckpt_20000.pth \
+    --resume model_ws/swa.pth \
     --data data/ \
     --ctx 2048 \
     --rope-base 50000 \
     --batch-size 4 \
     --global-batch-size 16384 \
+    --lr 0.001 --embed-lr 0.00665 --muon-lr 0.00707 \
     --schedule wsd \
     --phase decay \
-    --decay-iters 3000 \
+    --decay-iters 6000 \
     --decay-shape cosine \
     --min-lr-ratio 0.05 \
     --decay-curriculum h2e \
     --output-dir model_ctx2048_h2e
 ```
+
+> **Note:** For `fim-xs` (`d=512`), the default auto peak LRs are `--lr 0.002`,
+> `--embed-lr 0.0133`, `--muon-lr 0.01414`, so the values above are `0.5x` peak.
+> If decaying directly from a non-SWA WS checkpoint instead, omit the LR overrides
+> to decay from `1.0x` peak LR.
+
+### Checkpoint Averaging (`papote.swa`)
+
+`papote.swa` averages any directory of rolling checkpoints (sorted numerically by
+step, skipping `*_best.pth`) or explicit checkpoint paths in FP32 on CPU:
+
+```bash
+# Resume-ready SWA checkpoint for half-LR WSD decay (default: --mode v_only)
+uv run python -m papote.swa model_ws/ -o model_ws/swa.pth
+
+# Compact weights-only checkpoint (last 6 checkpoints, EMA decay 0.75) for inference / anytime eval
+uv run python -m papote.swa model_ws/ --last 6 --ema-decay 0.75 \
+    --mode weights_only -o model_ws/ema6_weights.pth
+```
+
+Modes:
+- `v_only` *(default)*: Full `--resume` checkpoint with averaged weights, zeroed AdamW `exp_avg` & Muon `momentum_buffer`, and preserved AdamW `exp_avg_sq`.
+- `weights_only`: Compact checkpoint (`model`, `bpe`, `model_type`, `experiment`) for inference, `papote.chat`, or `--pretrained`.
+- `full_opt`: Full `--resume` checkpoint keeping the latest checkpoint's optimizer state untouched.
 
 ### Single-Run WSD with Automatic `h2e` Decay
 
