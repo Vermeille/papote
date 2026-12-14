@@ -1,6 +1,7 @@
 from collections import deque
 import html
 import math
+import os
 import torch
 import torch.nn.functional as F
 import random
@@ -467,6 +468,26 @@ def restore_training_state(
     keep_clip = opt_cb.clip_grad_norm
 
     recipe.load_state_dict(resume_ckpt)
+
+    # Prevent branching `--resume <ws_ckpt> --output-dir <new_dir>` from deleting
+    # checkpoints in the source directory via restored Checkpoint.saved_fnames.
+    test_loop = getattr(recipe, "test_loop", None)
+    if test_loop is not None and hasattr(test_loop, "callbacks"):
+        for bucket in getattr(test_loop.callbacks, "cbs", ()):
+            for cb in bucket:
+                if isinstance(cb, tcb.Checkpoint):
+                    target_dir = os.path.normpath(os.path.dirname(cb.filename_base))
+                    cb.saved_fnames = [
+                        p
+                        for p in cb.saved_fnames
+                        if os.path.normpath(os.path.dirname(p)) == target_dir
+                    ]
+                    if (
+                        cb.last_best_name is not None
+                        and os.path.normpath(os.path.dirname(cb.last_best_name))
+                        != target_dir
+                    ):
+                        cb.last_best_name = None
 
     if model is not None and (target_ctx is not None or rope_base is not None):
         prior_ctx = int(model.context_size.item()) if hasattr(model, "context_size") else None
@@ -1141,10 +1162,10 @@ def train(
         raw_train_loader = DataLoader(
             sampler,
             LOCAL_BS,
-            num_workers=4,
+            num_workers=2,
             drop_last=True,
             pin_memory=True,
-            prefetch_factor=4,
+            prefetch_factor=2,
             persistent_workers=True,
         )
         train_loader = DifficultyCurriculumLoader(
@@ -1165,10 +1186,10 @@ def train(
         train_loader = data.SynchronizedDataLoader(
             sampler,
             LOCAL_BS,
-            num_workers=4,
+            num_workers=2,
             drop_last=True,
             pin_memory=True,
-            prefetch_factor=4,
+            prefetch_factor=2,
             persistent_workers=True,
         )
 
@@ -1222,30 +1243,56 @@ def train(
         test_loss = 0
         topk = tcb.TopkAccAvg(15, False, "running")
         num_bytes = 0
-        topk.on_epoch_start(state)
+        use_chunked = bool(getattr(basem, "chunked_ce", False))
+        topk_hits = 0.0
+        topk_total = 0
+        if not use_chunked:
+            topk.on_epoch_start(state)
         for x, y in test_loader:
             xgpu = x.to(device, non_blocking=True)
             ygpu = y.to(device, non_blocking=True)
             mask = exp.loss_mask(xgpu, ygpu)
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                preds = m(xgpu).float()
-            loss = (
-                F.cross_entropy(
-                    preds.transpose(1, 2),
-                    ygpu,
-                    reduction="none",
+            if use_chunked:
+
+                def _eval_chunk_ce(logits_bvt, targets_bt, reduction="none"):
+                    nonlocal topk_hits, topk_total
+                    k = min(15, logits_bvt.shape[1])
+                    top_idx = torch.topk(logits_bvt, k, dim=1).indices
+                    topk_hits += float(
+                        top_idx.eq(targets_bt.unsqueeze(1)).any(dim=1).sum().item()
+                    )
+                    topk_total += int(targets_bt.numel())
+                    return F.cross_entropy(logits_bvt, targets_bt, reduction=reduction)
+
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    loss = basem(xgpu, output_ids=ygpu, loss_fn=_eval_chunk_ce) * mask
+            else:
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    preds = m(xgpu).float()
+                loss = (
+                    F.cross_entropy(
+                        preds.transpose(1, 2),
+                        ygpu,
+                        reduction="none",
+                    )
+                    * mask
                 )
-                * mask
-            )
-            state["pred"] = preds.transpose(1, 2)
-            state["batch"] = (xgpu, ygpu)
-            topk.on_batch_end(state)
+                state["pred"] = preds.transpose(1, 2)
+                state["batch"] = (xgpu, ygpu)
+                topk.on_batch_end(state)
+                del preds
             test_loss += loss.sum().item()
             num_bytes += (token_bytes[ygpu] * mask).sum().item()
+            del loss
             del xgpu
             del ygpu
         test_loss = torch.tensor(test_loss / max(num_bytes, 1))
-        topk.on_epoch_end(state)
+        if use_chunked:
+            state["metrics"]["topk15_acc"] = topk_hits / max(topk_total, 1)
+        else:
+            topk.on_epoch_end(state)
+            state.pop("pred", None)
+            state.pop("batch", None)
 
         basem.train()
         torch.cuda.empty_cache()
