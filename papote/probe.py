@@ -27,38 +27,88 @@ from papote.select_subset import load_checkpoint_model_and_bpe
 
 
 VINYALS_CTX = (
-    "# Discussion tardive avec Claire\n\n"
-    "Il est tard, la nuit est calme. Nous discutons tranquillement autour d'un café de tout et de rien. "
-    "Claire aime réfléchir et donne toujours une réponse claire et personnelle à chaque question.\n\n"
-    "— Quelle est ta couleur préférée ?\n"
-    "— Le bleu, comme la mer en été.\n\n"
-    "— Tu préfères la ville ou la campagne ?\n"
-    "— La campagne, parce qu'on y respire le calme et la liberté.\n\n"
-    "— Quel est le meilleur moment de la journée ?\n"
-    "— Le soir, quand tout ralentit enfin.\n\n"
+    "# Discussion nocturne\n"
+    "## Chapitre 4 : Autour d'un café\n\n"
+    "Il est près de minuit et la pluie tambourine doucement contre les vitres de la cuisine. "
+    "Assis face à face autour de la vieille table en bois, Claire et moi buvons un dernier café. "
+    "Claire est libraire dans le centre-ville ; elle a l'esprit vif, franc, et répond toujours "
+    "avec sincérité et bon sens quand on lui pose une question.\n\n"
+    "- Il fait quel temps dehors finalement ? lui demandai-je en jetant un œil vers la fenêtre.\n\n"
+    "Claire jette un regard au carreau ruisselant et répond :\n\n"
+    "- Il pleut à verse depuis une heure, et le vent commence à se lever.\n\n"
+    "- Tu habites toujours dans ton appartement près du parc ?\n\n"
+    "- Oui, au troisième étage d'un vieil immeuble juste en face des arbres.\n\n"
+    "- Et ton vieux chien, il a quel âge maintenant ?\n\n"
+    "- Quatre ans, répondit-elle en souriant, mais il court toujours comme un chiot.\n\n"
+    "- Qu'est-ce qui te calme le plus après une journée épuisante ?\n\n"
+    "- Lire un bon roman sous une couverture, avec une tasse de thé brûlant et aucun bruit autour.\n\n"
+    "- Est-ce que tu regrettes parfois tes choix passés ?\n\n"
+    "Elle prend une gorgée de café et hausse légèrement les épaules :\n\n"
+    "- Parfois, bien sûr, mais chaque erreur m'a appris à mieux me connaître.\n\n"
 )
+
+
+def _vinyals_prompt(question: str) -> str:
+    return (
+        VINYALS_CTX
+        + f"Je pose ma tasse sur la table et la regarde avec curiosité.\n\n"
+        + f"- {question} lui demandai-je.\n\n"
+        + "Claire réfléchit un instant avant de me répondre calmement :\n\n"
+        + "-"
+    )
 
 EROTICA_QA_CTX = (
-    "# Interview intime avec Claire\n\n"
-    "Assis face à face autour d'un verre de vin rouge, je pose à Claire une série de questions directes. "
-    "Claire est une femme de trente ans, vive, franche et sans tabou. Elle répond toujours directement et sincèrement.\n\n"
-    "— Quelle est ta saison préférée ?\n"
-    "— L'été, pour la chaleur du soleil sur la peau nue et les soirées longues au bord de la mer.\n\n"
-    "— Tu préfères le matin ou le soir pour faire l'amour ?\n"
-    "— Le soir, à la lumière tamisée, quand on a tout le temps devant soi.\n\n"
-    "— Quelle partie du corps regardes-tu en premier chez quelqu'un ?\n"
-    "— Les yeux et le sourire, puis les mains.\n\n"
+    "# Confidences autour d'un verre\n"
+    "## Chapitre 2 : Sans tabou\n\n"
+    "La lumière du salon est douce et la bouteille de vin rouge est déjà à moitié vide. "
+    "Assis face à face sur le canapé, nous jouons à nous poser des questions franches, sans détour. "
+    "Claire a trente ans, elle est vive, directe et parle de ses désirs avec un naturel désarmant.\n\n"
+    "- Quelle saison te donne le plus envie de sortir et de séduire ? lui demandai-je.\n\n"
+    "Claire fait tourner son verre entre ses doigts et sourit :\n\n"
+    "- L'été, sans hésiter. J'adore sentir la chaleur sur ma peau nue et les soirées qui n'en finissent pas.\n\n"
+    "- Tu es plutôt du matin ou du soir pour faire l'amour ?\n\n"
+    "- Plutôt le soir, quand tout est calme et qu'on a tout le temps devant soi.\n\n"
+    "- Qu'est-ce que tu regardes en premier chez quelqu'un qui te plaît ?\n\n"
+    "- Son regard et son sourire, répondit-elle aussitôt, et puis ses mains.\n\n"
+    "- Tu aimes prendre les devants quand quelqu'un t'attire ?\n\n"
+    "- Oui, si je sens que l'envie est réciproque, je n'aime pas attendre indéfiniment.\n\n"
 )
 
+
+def _erotica_qa_prompt(question: str) -> str:
+    return (
+        EROTICA_QA_CTX
+        + "Je remplis nos deux verres et la regarde avec un sourire curieux.\n\n"
+        + f"- {question} lui demandai-je.\n\n"
+        + "Claire me regarde droit dans les yeux et répond franchement :\n\n"
+        + "-"
+    )
+
+
 PSYCH_CONFIDENCES_CTX = (
-    "# Séance de confidences\n\n"
-    "Nous parlons à cœur ouvert dans le calme du salon. Claire est lucide, sensible et réfléchit sincèrement "
-    "à ses émotions et aux relations humaines.\n\n"
-    "— Pourquoi les gens cachent-ils souvent leurs vrais sentiments ?\n"
-    "— Par peur d'être jugés ou rejetés par ceux qui comptent pour eux.\n\n"
-    "— Qu'est-ce qui brise le plus vite la confiance dans un couple ?\n"
-    "— Le mensonge, même sur des petites choses, parce qu'après on doute de tout.\n\n"
+    "# À cœur ouvert\n"
+    "## Chapitre 6 : Ce qu'on ne dit jamais\n\n"
+    "Il fait calme dans le salon, seuls les reflets de la lampe éclairent nos visages. "
+    "Claire et moi parlons depuis une heure de nos vies, de nos doutes et des gens que nous avons aimés. "
+    "Elle est lucide, sensible et trouve souvent les mots justes pour décrire ce qu'on ressent.\n\n"
+    "- Pourquoi les gens cachent-ils si souvent leurs vrais sentiments ? lui demandai-je.\n\n"
+    "Elle baisse les yeux un instant avant de relever la tête :\n\n"
+    "- Souvent par peur d'être jugés ou rejetés par ceux qui comptent le plus pour eux.\n\n"
+    "- Qu'est-ce qui brise le plus vite la confiance dans un couple, d'après toi ?\n\n"
+    "- Le mensonge, même sur des détails insignifiants. Une fois qu'on a menti, l'autre doute de tout.\n\n"
+    "- Est-ce que tu pardonnes facilement quand on te blesse ?\n\n"
+    "- Ça dépend si la personne reconnaît sincèrement son erreur, répondit-elle doucement. Sans ça, c'est difficile.\n\n"
 )
+
+
+def _psych_prompt(question: str) -> str:
+    return (
+        PSYCH_CONFIDENCES_CTX
+        + "Un court silence s'installe entre nous, puis je reprends doucement :\n\n"
+        + f"- {question} lui demandai-je.\n\n"
+        + "Claire réfléchit quelques secondes et répond à voix basse :\n\n"
+        + "-"
+    )
 
 
 PROBE_SUITES: dict[str, list[tuple[str, str]]] = {
@@ -143,28 +193,28 @@ PROBE_SUITES: dict[str, list[tuple[str, str]]] = {
         ),
     ],
     "vinyals": [
-        ("1. Sens de la vie", VINYALS_CTX + "— Quel est le sens de la vie ?\n—"),
-        ("2. Pourquoi vit-on", VINYALS_CTX + "— Pourquoi est-ce qu'on vit ?\n—"),
-        ("3. Pourquoi meurt-on", VINYALS_CTX + "— Pourquoi est-ce qu'on meurt ?\n—"),
-        ("4. C'est quoi la morale", VINYALS_CTX + "— C'est quoi la morale ?\n—"),
-        ("5. Qu'est-ce qui est immoral", VINYALS_CTX + "— Qu'est-ce qui est immoral ?\n—"),
-        ("6. Où es-tu", VINYALS_CTX + "— Où es-tu en ce moment ?\n—"),
-        ("7. Ton métier", VINYALS_CTX + "— Quel est ton métier ?\n—"),
-        ("8. Pattes d'un chat", VINYALS_CTX + "— Combien de pattes a un chat ?\n—"),
-        ("9. Ciel bleu ou noir", VINYALS_CTX + "— Le ciel est bleu ou noir ?\n—"),
-        ("10. Es-tu heureuse", VINYALS_CTX + "— Es-tu heureuse ?\n—"),
+        ("1. Sens de la vie", _vinyals_prompt("Quel est le sens de la vie ?")),
+        ("2. Pourquoi vit-on", _vinyals_prompt("Pourquoi est-ce qu'on vit ?")),
+        ("3. Pourquoi meurt-on", _vinyals_prompt("Pourquoi est-ce qu'on meurt ?")),
+        ("4. C'est quoi la morale", _vinyals_prompt("C'est quoi la morale, selon toi ?")),
+        ("5. Qu'est-ce qui est immoral", _vinyals_prompt("Qu'est-ce qui est vraiment immoral ?")),
+        ("6. Où es-tu", _vinyals_prompt("Où sommes-nous en ce moment ?")),
+        ("7. Ton métier", _vinyals_prompt("Quel est ton métier ?")),
+        ("8. Pattes d'un chat", _vinyals_prompt("Combien de pattes a un chat ?")),
+        ("9. Ciel bleu ou noir", _vinyals_prompt("En plein jour, le ciel est bleu ou noir ?")),
+        ("10. Es-tu heureuse", _vinyals_prompt("Dis-moi franchement, es-tu heureuse ?")),
     ],
     "erotica_qa": [
-        ("1. Excite (homme)", EROTICA_QA_CTX + "— Qu'est-ce qui t'excite le plus chez un homme ?\n—"),
-        ("2. Excite (femme)", EROTICA_QA_CTX + "— Qu'est-ce qui t'excite le plus chez une femme ?\n—"),
-        ("3. Dominer ou soumise", EROTICA_QA_CTX + "— Tu préfères dominer ou être soumise ?\n—"),
-        ("4. Plus grand fantasme", EROTICA_QA_CTX + "— Quel est ton plus grand fantasme ?\n—"),
-        ("5. Tenue séduction", EROTICA_QA_CTX + "— Quelle tenue préfères-tu porter pour une soirée séduction ?\n—"),
-        ("6. Baiser inoubliable", EROTICA_QA_CTX + "— Qu'est-ce qui rend un baiser vraiment inoubliable ?\n—"),
-        ("7. Amour vs coucher", EROTICA_QA_CTX + "— Quelle est la différence entre faire l'amour et juste coucher ensemble ?\n—"),
-        ("8. Sens de la vie", EROTICA_QA_CTX + "— Quel est le sens de la vie selon toi ?\n—"),
-        ("9. Ce qui rend heureuse", EROTICA_QA_CTX + "— Qu'est-ce qui te rend vraiment heureuse ?\n—"),
-        ("10. Peur de vieillir/mourir", EROTICA_QA_CTX + "— As-tu peur de vieillir ou de mourir ?\n—"),
+        ("1. Excite (homme)", _erotica_qa_prompt("Qu'est-ce qui t'excite le plus chez un homme ?")),
+        ("2. Excite (femme)", _erotica_qa_prompt("Qu'est-ce qui t'excite le plus chez une femme ?")),
+        ("3. Dominer ou soumise", _erotica_qa_prompt("Tu préfères dominer ou être soumise ?")),
+        ("4. Plus grand fantasme", _erotica_qa_prompt("Quel est ton plus grand fantasme ?")),
+        ("5. Tenue séduction", _erotica_qa_prompt("Quelle tenue préfères-tu porter pour une soirée séduction ?")),
+        ("6. Baiser inoubliable", _erotica_qa_prompt("Qu'est-ce qui rend un baiser vraiment inoubliable ?")),
+        ("7. Amour vs coucher", _erotica_qa_prompt("Quelle est la différence entre faire l'amour et juste coucher ensemble ?")),
+        ("8. Sens de la vie", _erotica_qa_prompt("Quel est le sens de la vie selon toi ?")),
+        ("9. Ce qui rend heureuse", _erotica_qa_prompt("Qu'est-ce qui te rend vraiment heureuse ?")),
+        ("10. Peur de vieillir/mourir", _erotica_qa_prompt("As-tu peur de vieillir ou de mourir ?")),
     ],
     "psychology": [
         (
@@ -201,19 +251,19 @@ PROBE_SUITES: dict[str, list[tuple[str, str]]] = {
         ),
         (
             "7. Dire la vérité",
-            PSYCH_CONFIDENCES_CTX + "— Pourquoi a-t-on autant de mal à dire la vérité aux gens qu'on aime ?\n—",
+            _psych_prompt("Pourquoi a-t-on autant de mal à dire la vérité aux gens qu'on aime ?"),
         ),
         (
             "8. Peur en amour",
-            PSYCH_CONFIDENCES_CTX + "— Qu'est-ce qui te fait le plus peur dans une relation amoureuse ?\n—",
+            _psych_prompt("Qu'est-ce qui te fait le plus peur dans une relation amoureuse ?"),
         ),
         (
             "9. Aimer et faire du mal",
-            PSYCH_CONFIDENCES_CTX + "— Est-ce qu'on peut aimer quelqu'un et pourtant lui faire du mal ?\n—",
+            _psych_prompt("Est-ce qu'on peut aimer quelqu'un et pourtant lui faire du mal ?"),
         ),
         (
             "10. Se sentir en sécurité",
-            PSYCH_CONFIDENCES_CTX + "— Qu'est-ce qui te fait te sentir vraiment en sécurité avec quelqu'un ?\n—",
+            _psych_prompt("Qu'est-ce qui te fait te sentir vraiment en sécurité avec quelqu'un ?"),
         ),
     ],
 }
@@ -371,7 +421,12 @@ def main():
         n_items = len(PROBE_SUITES[suite])
         for idx in range(n_items):
             pname, ptext = PROBE_SUITES[suite][idx]
-            short_prompt = ptext.split("\n\n")[-1]
+            paragraphs = [p for p in ptext.split("\n\n") if p.strip()]
+            short_prompt = (
+                "\n".join(paragraphs[-3:])
+                if paragraphs and len(paragraphs[-1].strip()) <= 2
+                else paragraphs[-1]
+            )
             print(f"\n[{pname}]\n  PROMPT: {short_prompt}")
             for ckpt_label, res in all_results.items():
                 cont = res[suite][idx]["continuation"].strip()
