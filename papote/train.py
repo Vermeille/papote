@@ -519,8 +519,10 @@ def restore_training_state(
         scheduler._apply_schedule()
 
 
-def parse_difficulty_band(spec: str | tuple[float, float]) -> tuple[float, float]:
-    """Parse a percentile band like ``'0.40,0.80'`` into ``(lo, hi)`` in ``[0, 1]``."""
+def parse_difficulty_band(
+    spec: str | tuple[float, float], *, absolute: bool = False
+) -> tuple[float, float]:
+    """Parse a band like ``'0.40,0.80'`` (percentile) or ``'1.04,1.40'`` (BPB)."""
     if isinstance(spec, (tuple, list)):
         if len(spec) != 2:
             raise ValueError(f"Expected 2-element band, got {spec!r}")
@@ -532,8 +534,12 @@ def parse_difficulty_band(spec: str | tuple[float, float]) -> tuple[float, float
                 f"Expected difficulty band 'lo,hi' (e.g. '0.40,0.80'), got {spec!r}"
             )
         lo, hi = float(parts[0]), float(parts[1])
-    if not (0.0 <= lo < hi <= 1.0):
-        raise ValueError(f"Expected 0.0 <= lo < hi <= 1.0, got ({lo}, {hi})")
+    if absolute:
+        if not (0.0 <= lo < hi):
+            raise ValueError(f"Expected 0.0 <= lo < hi for BPB band, got ({lo}, {hi})")
+    else:
+        if not (0.0 <= lo < hi <= 1.0):
+            raise ValueError(f"Expected 0.0 <= lo < hi <= 1.0, got ({lo}, {hi})")
     return (lo, hi)
 
 
@@ -572,10 +578,13 @@ class DifficultyCurriculumLoader:
         synchronize_ddp: bool = True,
         log_transitions: bool = True,
     ):
-        if mode != "h2e":
-            raise ValueError(f"Unknown decay curriculum mode {mode!r}; expected 'h2e'")
-        self.hard_band = parse_difficulty_band(hard_band)
-        self.easy_band = parse_difficulty_band(easy_band)
+        if mode not in ("h2e", "h2e-bpb"):
+            raise ValueError(
+                f"Unknown decay curriculum mode {mode!r}; expected 'h2e' or 'h2e-bpb'"
+            )
+        is_abs = mode == "h2e-bpb"
+        self.hard_band = parse_difficulty_band(hard_band, absolute=is_abs)
+        self.easy_band = parse_difficulty_band(easy_band, absolute=is_abs)
         if not (0.0 < float(split) < 1.0):
             raise ValueError(f"Expected 0.0 < split < 1.0, got {split!r}")
         self.loader = loader
@@ -614,6 +623,9 @@ class DifficultyCurriculumLoader:
         return ("easy", self.easy_band)
 
     def _quantiles(self, band: tuple[float, float]) -> tuple[float, float]:
+        if self.mode == "h2e-bpb":
+            self.last_cutoffs = (band[0], band[1])
+            return band[0], band[1]
         vals = torch.tensor(list(self._history), dtype=torch.float32)
         lo_q = float(torch.quantile(vals, band[0]).item())
         hi_q = float(torch.quantile(vals, band[1]).item())
@@ -721,35 +733,44 @@ class DifficultyCurriculumLoader:
                 continue
 
             phase_name, band = active
+            is_abs = self.mode == "h2e-bpb"
             if phase_name != self._active_phase:
                 accepted.clear()
                 self._active_phase = phase_name
-                if self.log_transitions and len(self._history) >= self.min_history:
+                if self.log_transitions and (is_abs or len(self._history) >= self.min_history):
                     lo_q, hi_q = self._quantiles(band)
-                    print(
-                        f"[DecayCurriculum] phase={phase_name} "
-                        f"band=p{int(round(band[0] * 100))}-p{int(round(band[1] * 100))} "
-                        f"(BPB [{lo_q:.3f}, {hi_q:.3f}], history={len(self._history)})",
-                        flush=True,
-                    )
+                    if is_abs:
+                        print(
+                            f"[DecayCurriculum] phase={phase_name} mode=h2e-bpb "
+                            f"(BPB [{lo_q:.3f}, {hi_q:.3f}])",
+                            flush=True,
+                        )
+                    else:
+                        print(
+                            f"[DecayCurriculum] phase={phase_name} "
+                            f"band=p{int(round(band[0] * 100))}-p{int(round(band[1] * 100))} "
+                            f"(BPB [{lo_q:.3f}, {hi_q:.3f}], history={len(self._history)})",
+                            flush=True,
+                        )
 
-            # Warm up quantile ring buffer once at decay entry without discarding batches
-            announced_after_warmup = len(self._history) >= self.min_history
-            while len(self._history) < self.min_history:
-                try:
-                    cand = next(raw_it)
-                except StopIteration:
-                    break
-                if target_bs is None:
-                    target_bs = self._batch_size(cand)
-                bpbs = self._score_batch_bpb(cand)
-                for s in bpbs.tolist():
-                    if math.isfinite(s):
-                        self._history.append(s)
-                warmup_batches.append((cand, bpbs))
+            # Warm up quantile ring buffer once at decay entry (percentile mode only)
+            announced_after_warmup = is_abs or len(self._history) >= self.min_history
+            if not is_abs:
+                while len(self._history) < self.min_history:
+                    try:
+                        cand = next(raw_it)
+                    except StopIteration:
+                        break
+                    if target_bs is None:
+                        target_bs = self._batch_size(cand)
+                    bpbs = self._score_batch_bpb(cand)
+                    for s in bpbs.tolist():
+                        if math.isfinite(s):
+                            self._history.append(s)
+                    warmup_batches.append((cand, bpbs))
 
-            if not self._history:
-                return
+                if not self._history:
+                    return
 
             lo_q, hi_q = self._quantiles(band)
             if self.log_transitions and not announced_after_warmup:
@@ -1176,8 +1197,12 @@ def train(
             scheduler,
             device,
             mode=decay_curriculum,
-            hard_band=parse_difficulty_band(curriculum_hard_band),
-            easy_band=parse_difficulty_band(curriculum_easy_band),
+            hard_band=parse_difficulty_band(
+                curriculum_hard_band, absolute=(decay_curriculum == "h2e-bpb")
+            ),
+            easy_band=parse_difficulty_band(
+                curriculum_easy_band, absolute=(decay_curriculum == "h2e-bpb")
+            ),
             split=curriculum_split,
             synchronize_ddp=True,
             log_transitions=(rank == 0),
@@ -1455,8 +1480,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "--decay-curriculum",
         default="none",
-        choices=["none", "h2e"],
-        help="Online self-scored difficulty curriculum during decay ('h2e': hard_band -> easy_band)",
+        choices=["none", "h2e", "h2e-bpb"],
+        help="Online self-scored difficulty curriculum during decay ('h2e': percentile bands, 'h2e-bpb': absolute BPB threshold bands)",
     )
     parser.add_argument(
         "--curriculum-hard-band",
