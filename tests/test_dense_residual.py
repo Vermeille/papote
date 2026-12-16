@@ -1,6 +1,11 @@
 import torch
 
-from papote.model import Transformer, make_transformer
+from papote.model import (
+    Transformer,
+    default_swiglu_dim,
+    make_transformer,
+    transformer_from_checkpoint,
+)
 from papote.train import build_optimizer
 
 
@@ -65,3 +70,20 @@ def test_dense_alphas_zero_weight_decay_and_fim_xs_dense():
                 assert grp["weight_decay"] == 0.0
                 found += 1
     assert found == len(model.dense_alphas)
+
+
+def test_swiglu_default_dim_and_legacy_checkpoint_reload():
+    assert default_swiglu_dim(384) == 1024
+    assert default_swiglu_dim(512) == 1344
+    assert default_swiglu_dim(768) == 2048
+
+    model = make_transformer("fim-xs-dense", vocab_size=256, context_len=32)
+    assert model.transformer_blocks[0].feed_forward[2].in_features == 1344
+
+    # Legacy 4*d checkpoints must still rebuild cleanly via transformer_from_checkpoint
+    legacy = make_transformer("fim-xs-dense", vocab_size=256, context_len=32, mlp_dim=2048)
+    rebuilt = transformer_from_checkpoint(
+        {"model_type": "fim-xs-dense", "model": legacy.state_dict()}
+    )
+    rebuilt.load_state_dict(legacy.state_dict(), strict=True)
+    assert rebuilt.transformer_blocks[0].feed_forward[2].in_features == 2048

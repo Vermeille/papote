@@ -374,6 +374,13 @@ class GEGLU(nn.Module):
         return x * F.gelu(gate)
 
 
+def default_swiglu_dim(hidden_size: int) -> int:
+    """Standard (8/3) * d SwiGLU hidden width (8*d^2 params), rounded to a tensor-core friendly multiple."""
+    raw = (8 * hidden_size) // 3
+    mult = 64 if hidden_size >= 64 else 8
+    return max(mult, ((raw + mult // 2) // mult) * mult)
+
+
 class SwiGLU(nn.Module):
     def __init__(self):
         super().__init__()
@@ -393,8 +400,10 @@ class TransformerBlock(nn.Module):
         bf16_sdpa=True,
         max_seq_len=None,
         rope_base=10000.0,
+        mlp_dim=None,
     ):
         super().__init__()
+        eff_mlp_dim = default_swiglu_dim(hidden_size) if mlp_dim is None else int(mlp_dim)
         self.layer_norm1 = RMSNorm(hidden_size, elementwise_affine=True)
         self.sa = SelfAttention(
             hidden_size,
@@ -409,9 +418,9 @@ class TransformerBlock(nn.Module):
         self.layer_norm2 = RMSNorm(hidden_size, elementwise_affine=True)
         self.canon_c = Canon(hidden_size, 4)
         self.feed_forward = nn.Sequential(
-            fan_in_init(nn.Linear(hidden_size, 8 * hidden_size)),
+            fan_in_init(nn.Linear(hidden_size, 2 * eff_mlp_dim)),
             SwiGLU(),
-            tu.constant_init(nn.Linear(4 * hidden_size, hidden_size, bias=False), 0),
+            tu.constant_init(nn.Linear(eff_mlp_dim, hidden_size, bias=False), 0),
         )
 
     def forward(self, x, kv_cache=None, positions=None):
@@ -474,6 +483,7 @@ class Transformer(nn.Module):
         unembed_init: str = "zero",
         rope_base: float = 10000.0,
         dense_residual: bool = False,
+        mlp_dim: int | None = None,
     ):
         super().__init__()
         self.register_buffer("context_size", torch.tensor(context_size))
@@ -496,6 +506,7 @@ class Transformer(nn.Module):
                     bf16_sdpa=bf16_sdpa,
                     max_seq_len=context_size,
                     rope_base=rope_base,
+                    mlp_dim=mlp_dim,
                 )
                 for _ in range(num_layers)
             ]
@@ -725,11 +736,16 @@ def transformer_from_checkpoint(checkpoint):
     rot_key = next((k for k in state.keys() if k == "rotary_flag" or k.endswith(".rotary_flag")), None)
     context_len = int(state[ctx_key]) if ctx_key is not None else 512
     rotary = bool(state[rot_key].item()) if rot_key is not None else True
+    ff_key = next(
+        (k for k in state.keys() if k.endswith(".feed_forward.2.weight")), None
+    )
+    extra = {"mlp_dim": int(state[ff_key].shape[1])} if ff_key is not None else {}
     return make_transformer(
         checkpoint["model_type"],
         vocab_size,
         context_len,
         rotary=rotary,
+        **extra,
     )
 
 
@@ -999,6 +1015,5 @@ def make_transformer(size, vocab_size, context_len, **kwargs):
     return Transformer(
         vocab_size,
         context_size=context_len,
-        **models[size],
-        **kwargs,
+        **{**models[size], **kwargs},
     )
