@@ -473,12 +473,14 @@ class Transformer(nn.Module):
         chunked_ce: bool = True,
         unembed_init: str = "zero",
         rope_base: float = 10000.0,
+        dense_residual: bool = False,
     ):
         super().__init__()
         self.register_buffer("context_size", torch.tensor(context_size))
         self.register_buffer("rotary_flag", torch.tensor(rotary))
         self.bf16_sdpa = bool(bf16_sdpa)
         self.chunked_ce = bool(chunked_ce)
+        self.dense_residual = bool(dense_residual)
         self.token_embedding = TokenDict(
             num_tokens, hidden_size, tied_embedding=False, unembed_init=unembed_init
         )
@@ -497,6 +499,13 @@ class Transformer(nn.Module):
                 )
                 for _ in range(num_layers)
             ]
+        )
+        self.dense_alphas = (
+            nn.ParameterList(
+                nn.Parameter(torch.ones(k + 1)) for k in range(2 * num_layers + 1)
+            )
+            if self.dense_residual
+            else None
         )
 
     def extend_context(self, context_size: int, rope_base: float | None = None):
@@ -567,14 +576,37 @@ class Transformer(nn.Module):
         def do(f, *args, **kwargs):
             return f(*args, **kwargs)
 
-        for i, transformer_block in enumerate(self.transformer_blocks):
-            f = do  # if i % 2 == 0 else torch.utils.checkpoint.checkpoint
-            outputs = f(
-                transformer_block,
-                outputs,
-                kv_cache[i] if kv_cache else None,
-                positions=positions,
-            )
+        if self.dense_residual:
+            feats = [outputs]
+
+            def mix(k):
+                a = self.dense_alphas[k].to(outputs.dtype)
+                h = a[0] * feats[0]
+                for j in range(1, len(feats)):
+                    h = h + a[j] * feats[j]
+                return h
+
+            for i, blk in enumerate(self.transformer_blocks):
+                feats.append(
+                    blk.sa(
+                        blk.canon_a(blk.layer_norm1(mix(2 * i))),
+                        kv_cache[i] if kv_cache else None,
+                        positions=positions,
+                    )
+                )
+                feats.append(
+                    blk.feed_forward(blk.canon_c(blk.layer_norm2(mix(2 * i + 1))))
+                )
+            outputs = mix(-1)
+        else:
+            for i, transformer_block in enumerate(self.transformer_blocks):
+                f = do  # if i % 2 == 0 else torch.utils.checkpoint.checkpoint
+                outputs = f(
+                    transformer_block,
+                    outputs,
+                    kv_cache[i] if kv_cache else None,
+                    positions=positions,
+                )
         if output_ids is not None and loss_fn is F.cross_entropy and not self.chunked_ce:
             linear_ce = getattr(F, "linear_cross_entropy", None)
             if linear_ce is not None:

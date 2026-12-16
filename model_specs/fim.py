@@ -47,5 +47,12 @@ def list_models():
             'num_heads': 32,
             'head_size': 128,
             'num_layers': 32
-        }
+        },
+        'fim-xs-dense': {
+            'hidden_size': 512,
+            'num_heads': 8,
+            'head_size': 64,
+            'num_layers': 8,
+            'dense_residual': True,
+        },
     }
