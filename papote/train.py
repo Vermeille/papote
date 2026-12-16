@@ -467,7 +467,10 @@ def restore_training_state(
     keep_grad_mul = opt_cb.grad_multiplier
     keep_clip = opt_cb.clip_grad_norm
 
-    recipe.load_state_dict(resume_ckpt)
+    # Drop auxiliary checkpoint metadata keys (e.g. `swa_sources` from `papote.swa`)
+    # that are not registered attributes on `recipe`.
+    filtered_ckpt = {k: v for k, v in resume_ckpt.items() if k in recipe.__dict__}
+    recipe.load_state_dict(filtered_ckpt)
 
     # Prevent branching `--resume <ws_ckpt> --output-dir <new_dir>` from deleting
     # checkpoints in the source directory via restored Checkpoint.saved_fnames.
