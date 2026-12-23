@@ -25,6 +25,9 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["papote*", "model_specs*"]
+
+[tool.setuptools.package-data]
+papote = ["templates/*.html", "static/*.css", "static/*.js"]
 [tool.uv.sources]
 torchelie = { git = "https://github.com/Vermeille/Torchelie.git", rev = "51878f8477f52fc7a667eca1ce86d543835971fe" }
 

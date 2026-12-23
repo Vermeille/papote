@@ -1,8 +1,10 @@
+import json
+import os
+import random
+import unicodedata
+import numpy as np
 import tqdm
 import torch
-import random
-import os
-import unicodedata
 import torch.nn.functional as F
 from torch.utils.data import IterableDataset
 import ftfy
@@ -249,6 +251,134 @@ class ChunkSampler(IterableDataset):
             yield out
 
 
+def is_token_shard_path(path) -> bool:
+    """Return True if ``path`` is an existing pre-tokenized ``.u16`` or ``.pt`` shard."""
+    if not isinstance(path, (str, os.PathLike)):
+        return False
+    p = os.fspath(path)
+    return os.path.isfile(p) and p.lower().endswith((".u16", ".pt"))
+
+
+class TokenShardSampler(IterableDataset):
+    """Fast IterableDataset streaming pre-tokenized fixed-length chunks from a ``.u16`` or ``.pt`` shard.
+
+    Avoids per-file disk I/O and live CPU BPE tokenization. Supports:
+      - ``.u16``: raw ``uint16`` binary array of shape ``(n_chunks, num_tokens)``
+        (validates sibling ``.json`` ``chunk_len`` if present).
+      - ``.pt``: saved ``torch.Tensor`` of shape ``(n_chunks, num_tokens)`` or a
+        ``dict[str, torch.Tensor]`` (such as balanced multi-source eval sets).
+    """
+
+    def __init__(
+        self,
+        path,
+        num_tokens,
+        to_input_and_target=NextTokenObjective(),
+        *,
+        rank=0,
+        world_size=1,
+        shuffle: bool | str = False,
+        seed: int = 2026,
+    ):
+        if world_size < 1 or not 0 <= rank < world_size:
+            raise ValueError("Expected world_size >= 1 and 0 <= rank < world_size")
+        if shuffle not in (False, True, "after_first"):
+            raise ValueError(
+                f"Expected shuffle in (False, True, 'after_first'), got {shuffle!r}"
+            )
+        self.path = os.fspath(path)
+        self.num_tokens = int(num_tokens)
+        self.to_input_and_target = to_input_and_target
+        self.rank = rank
+        self.world_size = world_size
+        self.shuffle = shuffle
+        self.seed = int(seed)
+        self._epoch = 0
+
+        lower = self.path.lower()
+        if lower.endswith(".u16"):
+            self._kind = "u16"
+            meta_path = os.path.splitext(self.path)[0] + ".json"
+            n_chunks = None
+            if os.path.isfile(meta_path):
+                with open(meta_path, "r", encoding="utf-8") as f:
+                    meta = json.load(f)
+                meta_len = int(meta.get("chunk_len", self.num_tokens))
+                if meta_len != self.num_tokens:
+                    raise ValueError(
+                        f"Shard {self.path} has chunk_len={meta_len}, expected {self.num_tokens}"
+                    )
+                if "n_chunks" in meta:
+                    n_chunks = int(meta["n_chunks"])
+            n_u16 = os.path.getsize(self.path) // 2
+            max_chunks = n_u16 // self.num_tokens
+            if max_chunks == 0:
+                raise ValueError(
+                    f"Shard {self.path} has {n_u16} uint16 values, fewer than num_tokens={self.num_tokens}"
+                )
+            self.n_chunks = min(n_chunks, max_chunks) if n_chunks is not None else max_chunks
+            self._pt_chunks = None
+        elif lower.endswith(".pt"):
+            self._kind = "pt"
+            obj = torch.load(self.path, map_location="cpu", weights_only=False)
+            if isinstance(obj, dict):
+                tensors = [torch.as_tensor(v, dtype=torch.long) for v in obj.values() if len(v) > 0]
+                chunks = torch.cat(tensors, dim=0) if tensors else torch.empty((0, self.num_tokens), dtype=torch.long)
+            else:
+                chunks = torch.as_tensor(obj, dtype=torch.long)
+            if chunks.ndim != 2 or chunks.shape[1] != self.num_tokens:
+                raise ValueError(
+                    f"Tensor shard {self.path} has shape {tuple(chunks.shape)}, expected (*, {self.num_tokens})"
+                )
+            self._pt_chunks = chunks.contiguous()
+            self.n_chunks = int(self._pt_chunks.shape[0])
+        else:
+            raise ValueError(f"Unsupported token shard extension for {self.path!r}")
+
+        print(
+            f"loaded token shard {self.path}: {self.n_chunks} chunks x {self.num_tokens} tokens "
+            f"({self.n_chunks * (self.num_tokens - 1) / 1e6:.2f}M train tokens)"
+        )
+
+    def __len__(self):
+        return (self.n_chunks - self.rank + self.world_size - 1) // self.world_size
+
+    def __iter__(self):
+        epoch = self._epoch
+        self._epoch += 1
+        worker = torch.utils.data.get_worker_info()
+
+        do_shuffle = self.shuffle is True or (self.shuffle == "after_first" and epoch > 0)
+        if do_shuffle:
+            rng = np.random.default_rng(self.seed + epoch)
+            order = rng.permutation(self.n_chunks)
+            order = order[self.rank :: self.world_size]
+            if worker is not None:
+                order = order[worker.id :: worker.num_workers]
+        else:
+            start = self.rank
+            step = self.world_size
+            if worker is not None:
+                start = self.rank + worker.id * self.world_size
+                step = self.world_size * worker.num_workers
+            order = range(start, self.n_chunks, step)
+
+        if self._kind == "u16":
+            mm = np.memmap(
+                self.path,
+                dtype=np.uint16,
+                mode="r",
+                shape=(self.n_chunks, self.num_tokens),
+            )
+            for idx in order:
+                chunk = torch.from_numpy(np.array(mm[idx], dtype=np.int64))
+                yield self.to_input_and_target(chunk)
+        else:
+            chunks = self._pt_chunks
+            for idx in order:
+                yield self.to_input_and_target(chunks[int(idx)])
+
+
 class SynchronizedDataLoader(torch.utils.data.DataLoader):
     """End a distributed epoch when the first rank runs out of batches.
 
@@ -361,7 +491,12 @@ def binary_entropy(logits, labels, reduction: str):
 
 
 class NFKC:
-    _MOJIBAKE_MARKERS = ("Ã", "â€", "Â", "\ufffd")
+    # Targeted UTF-8-decoded-as-Latin1 mojibake markers; avoids triggering slow pure-Python
+    # ftfy.fix_text() on normal French uppercase letters like 'Âme' or 'CHÂTEAU'.
+    _MOJIBAKE_MARKERS = (
+        "Ã©", "Ã¨", "Ã ", "Ãª", "Ã®", "Ã´", "Ã»", "Ã§", "Ã‰", "Ãˆ", "Ã€",
+        "â€™", "â€œ", "â€", "Â«", "Â»", "Â ", "\ufffd",
+    )
 
     def __call__(self, text):
         if any(m in text for m in self._MOJIBAKE_MARKERS):

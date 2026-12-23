@@ -379,11 +379,12 @@ def test_select_subset_filters_scoring_and_path_list_roundtrip(tmp_path):
 
 def test_probe_suites_and_native_transformer_generation():
     assert set(PROBE_SUITES.keys()) == {
-        "capabilities",
-        "story",
+        "psychology_depth",
+        "living_dialogue",
+        "plot_and_setup",
         "vinyals",
         "erotica_qa",
-        "psychology",
+        "reality_check",
     }
     bpe = BPE.load(str(Path(__file__).with_name("bpe.json")))
     model = _tiny_model(
@@ -393,9 +394,9 @@ def test_probe_suites_and_native_transformer_generation():
         model, bpe, "Bonjour", max_new_tokens=8, temperature=0.8, top_p=0.9, seed=7
     )
     assert isinstance(out, str)
-    res = run_probes(model, bpe, ["psychology"], max_new_tokens=6, seed=7)
-    assert len(res["psychology"]) == len(PROBE_SUITES["psychology"])
-    assert all(isinstance(item["continuation"], str) for item in res["psychology"])
+    res = run_probes(model, bpe, ["psychology_depth"], max_new_tokens=6, seed=7)
+    assert len(res["psychology_depth"]) == len(PROBE_SUITES["psychology_depth"])
+    assert all(isinstance(item["continuation"], str) for item in res["psychology_depth"])
 
 
 def test_scheduler_decay_progress():

@@ -1,0 +1,26 @@
+# Python / packaging / virtualenvs
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+build/
+dist/
+
+# Training runs, shards, and model weights
+generated/
+model_*/
+!model_specs/
+*.pth
+*.pt
+!benchmarks/assets/*.pt
+*.u16
+*.bin
+*.safetensors
+
+# Temporary / OS / editor files
+*.tmp
+*.log
+.DS_Store
+.env

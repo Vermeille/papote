@@ -1,30 +1,44 @@
 # Papote Codebase Guide
 
-This repository contains a from‑scratch implementation of language-model tooling
-and experiments. The `papote` package houses most of the code; `model_specs`
-contains Python modules describing various transformer configurations.
+This repository contains a from‑scratch PyTorch implementation of language-model
+training, evaluation, Soul probing, and mechanistic interpretability tooling.
+The `papote` package houses core modules; `model_specs` defines canonical
+architecture ladders; `benchmarks/` stores locked evaluation assets and reference
+scores; and `scripts/` holds shard-building, Santa training, and Trackio sync CLIs.
 
 ## Navigation
 - Use `rg` (ripgrep) to search through the source tree.
-- Core modules live under `papote/` (tokenizer, models, training scripts,
-  evaluation utilities).
-- `papote/tokenizer/` includes a C++/Cython BPE implementation. When modifying
-  files in this folder, run `make` to rebuild the extension.
+- Core modules live under `papote/`.
+- Locked eval chunks, canonical 16k French BPE, 157k French lexicon, and
+  Santa/Qwen/SmolLM2 reference scores live under `benchmarks/`.
+- Interactive HTML research documentation lives under `explanations/`.
 
 ## Important files and classes
-- `papote/model.py` – transformer architecture with `Transformer` (full model),
-  `TransformerBlock`, and attention utilities like `SelfAttention` and
-  `Rotary`.
-- `papote/tokenizer/tokenizer.pyx` – BPE tokenizer core defining `Merges`,
-  `Vocab`, and `TextData` classes. Rebuild via `make` after edits.
-- `papote/sampler.py` – text generation helpers such as `Sampler`, `TopK`,
-  `TopP`, `Temperature`, and `ForbiddenTokens`.
-- `papote/train.py` – training utilities including `MLMObjective`,
-  `RandomPad`, and `LogCtxLoss` for masked-language modeling and logging.
-- `papote/chat.py` and `papote/interactive.py` – command line interfaces for
-  chatting or running interactive experiments.
-- `model_specs/` – example model definitions like `tiny.py` or `chinchilla.py`
-  used to instantiate specific transformer configurations.
+- `papote/model.py` – canonical `Transformer`, `TransformerBlock`, `SelfAttention`
+  (Qwen input gate, Santa `feat64` sigmoid posterior gate, optional GQA and
+  asymmetric `v_head_size`), `Canon`, `Rotary` (with ABF `extend_context`),
+  `dense_residual`, and unified `load_checkpoint` (supports both `.pth` and
+  compact `_bf16.pt` snapshots).
+- `papote/bpe.py` – HuggingFace `tokenizers`-backed BPE wrapper (`BPE`) with
+  byte-length accounting for exact UTF-8 BPB.
+- `papote/eval.py` – canonical UTF-8 BPB, calibration (`ent_bpb`, `gap`, `T*`),
+  difficulty-band, and 5,000-resample 95% paired bootstrap evaluator (Papote & HF).
+- `papote/probe.py` – audited Soul Probes v2 (40 exact-logprob minimal pairs,
+  60 open-ended probes, 8 narrative/dialogue vibe scenes + 2 greedy anti-loop
+  checks) with Qwen/SmolLM2/Santa reference leaderboard.
+- `papote/mech.py` – mechanistic interpretability suite (`gates`, `rope` phantom
+  gradients, `norms` & positional BPB, and exact Direct Logit Attribution `dla`).
+- `papote/train.py`, `papote/swa.py`, `papote/select_subset.py` – general WSD +
+  Muon/AdamW trainer, checkpoint averaging (`v_only` / `weights_only`), and
+  offline file-level BPB subset selection.
+- `papote/sampler.py`, `papote/inspector.py`, `papote/server.py`, `papote/chat.py`,
+  `papote/interactive.py` – sampling helpers, Model Inspector tracing/web workbench
+  (`papote/templates/inspector.html`, `papote/static/inspector.{css,js}`), and CLI REPLs.
+- `model_specs/fim.py` – canonical `fim-*` and `santa-*` (`santa-mini` through
+  `santa-m-wide`) architecture definitions.
+- `scripts/build_fr_shard.py`, `scripts/train_santa.py`, `scripts/sync_trackio.py`
+  – zero-leakage `uint16` shard builder, Santa WSD + SWA `h2e v2` trainer, and
+  idempotent Trackio uploader.
 
 ## Environment
 This project relies on [`uv`](https://github.com/astral-sh/uv) for dependency
@@ -37,7 +51,8 @@ uv sync
 Use `uv run` to execute commands inside the project's virtual environment, e.g.:
 
 ```bash
-uv run python papote/chat.py
+uv run pytest
+uv run python -m papote.eval
 ```
 
 ## Running tests
@@ -48,22 +63,33 @@ uv run pytest
 ```
 
 Some tests exercise optional features and will be skipped if dependencies such
-as `torch` or `torchelie` are not installed. Install missing packages or note
-the skips in your report.
+as CUDA or `torchelie` are unavailable. Note any skips in your report.
 
 ## Contribution guidelines
 When submitting pull requests:
 
 - Provide concise, descriptive commit messages.
 - Run `uv run pytest` and include the command and results in the PR description.
-- Ensure documentation and code changes follow the existing style
-  conventions.
+- Ensure documentation and code changes follow the existing style conventions
+  (PEP8 for Python).
 
-## Usage tips
-- Interactive experiments can be launched with `uv run python papote/interactive.py`
-  or the chat interface `uv run python papote/chat.py`.
-- Model specification examples are in `model_specs/` and can be imported to
-  create transformers for training or evaluation.
-- When updating documentation or code, keep the style consistent with existing
-  files (PEP8 for Python).
-
+## Research & Communication Guardrails
+- **Be skeptical before claiming wins:** Never treat a single point estimate or
+  small delta as signal without checking empirical noise (95% paired bootstrap
+  CIs across chunks, seed-to-seed variance floor, per-source consistency, and
+  single-chunk outliers). State explicitly when a difference is within noise.
+- **Probe before training:** Challenge architectural hypotheses with cheap
+  mechanistic, spectral, or causal probes first—preferably on CPU—rather than
+  launching GPU runs just to keep the GPU busy.
+- **Explain mechanisms in plain language:** Whenever introducing a new variant,
+  gate, loss feature, or internal run slug, state the exact mathematical
+  operation and architectural diff on first mention instead of using opaque
+  names or jargon.
+- **Respect shared local GPU resources:** Before launching training on the
+  8 GiB RTX 4060 Ti, check `nvidia-smi` for free VRAM/contention (desktop apps
+  like Lightroom can hold 6–7 GiB and trigger slow PCIe spillover). Run
+  post-hoc weight/eval analysis on CPU when GPU is shared or unnecessary.
+- **Verify visuals and secrets hygiene:** Always visually inspect generated
+  PNG plots and exported PDF pages with `read_file` before presenting them.
+  Never print or echo credentials from `../century-RL/.env`, and never create
+  git commits unless explicitly requested.

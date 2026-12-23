@@ -146,11 +146,11 @@ def test_muon_original_adjust_and_fused_adamw_on_cuda():
     assert adam_opt.defaults.get("fused") is True
     assert muon_opt.defaults.get("adjust_lr_fn") == "original"
     assert muon_opt.param_groups[0]["lr"] == pytest.approx(default_muon_lr_for_width(64), rel=1e-6)
-    expected_muon_wd = 0.1 * (default_lr_for_width(64) / default_muon_lr_for_width(64))
+    expected_muon_wd = 0.4 * 0.1 * (default_lr_for_width(64) / default_muon_lr_for_width(64))
     assert muon_opt.param_groups[0]["weight_decay"] == pytest.approx(expected_muon_wd, rel=1e-6)
     assert (
         muon_opt.param_groups[0]["lr"] * muon_opt.param_groups[0]["weight_decay"]
-        == pytest.approx(default_lr_for_width(64) * 0.1, rel=1e-6)
+        == pytest.approx(0.4 * default_lr_for_width(64) * 0.1, rel=1e-6)
     )
 
     opt_custom_wd = build_optimizer(

@@ -908,7 +908,7 @@ def build_optimizer(
                 and min(p.shape) >= 32
             ):
                 muon_params.append(p)
-            elif p.ndim <= 1 or "embedding" in name:
+            elif p.ndim <= 1 or "embedding" in name or "dense_alphas" in name:
                 adam_nodecay.append(p)
             else:
                 adam_decay.append(p)
@@ -946,7 +946,7 @@ def build_optimizer(
             eff_muon_wd = (
                 float(muon_weight_decay)
                 if muon_weight_decay is not None
-                else float(weight_decay) * (eff_lr / max(eff_muon_lr, 1e-12))
+                else 0.4 * float(weight_decay) * (eff_lr / max(eff_muon_lr, 1e-12))
             )
             opts.append(
                 torch.optim.Muon(
@@ -1034,6 +1034,10 @@ def train(
     curriculum_hard_band="0.40,0.80",
     curriculum_easy_band="0.10,0.40",
     curriculum_split=0.5,
+    z_loss=0.0,
+    test_every=500,
+    log_every=10,
+    sample_eval=True,
 ):
     device = (
         torch.device("cuda", rank) if torch.cuda.is_available() else torch.device("cpu")
@@ -1110,28 +1114,56 @@ def train(
                 f"(prior ctx={prior_ctx}, rope_base={rope_base or 'preserved'})"
             )
     print(m)
-    sampler = data.ChunkSampler(
-        datapath,
-        CTX + 1,
-        "<|SOH|>",
-        exp.transforms(),
-        to_input_and_target=exp.objective(),
-        rank=rank,
-        world_size=world_size,
-    )
+    using_train_shard = data.is_token_shard_path(datapath)
+    if using_train_shard:
+        if experiment in ("fim", "randomcase"):
+            raise ValueError(
+                f"Experiment {experiment!r} applies text/pre-chunk transforms and "
+                f"cannot use pre-tokenized shard {datapath!r}"
+            )
+        sampler = data.TokenShardSampler(
+            datapath,
+            CTX + 1,
+            to_input_and_target=exp.objective(),
+            rank=rank,
+            world_size=world_size,
+            shuffle="after_first",
+        )
+    else:
+        sampler = data.ChunkSampler(
+            datapath,
+            CTX + 1,
+            "<|SOH|>",
+            exp.transforms(),
+            to_input_and_target=exp.objective(),
+            rank=rank,
+            world_size=world_size,
+        )
 
-    test_sampler = data.ChunkSampler(
-        test_dir or "./test",
-        CTX + 1,
-        "<|SOH|>",
-        EXPERIMENTS["base"](bpe, CTX).transforms(),
-        to_input_and_target=data.NextTokenObjective(),
-    )
-    if test_dir is None:
-        random.seed(42)
-        random.shuffle(sampler.files)
-        test_sampler.files = sampler.files[:10]
-        sampler.files = sampler.files[10:]
+    if test_dir is not None and data.is_token_shard_path(test_dir):
+        test_sampler = data.TokenShardSampler(
+            test_dir,
+            CTX + 1,
+            to_input_and_target=data.NextTokenObjective(),
+            shuffle=False,
+        )
+    else:
+        test_sampler = data.ChunkSampler(
+            test_dir or "./test",
+            CTX + 1,
+            "<|SOH|>",
+            EXPERIMENTS["base"](bpe, CTX).transforms(),
+            to_input_and_target=data.NextTokenObjective(),
+        )
+        if test_dir is None:
+            if using_train_shard:
+                raise ValueError(
+                    "Please specify --test-dir when training from a pre-tokenized shard"
+                )
+            random.seed(42)
+            random.shuffle(sampler.files)
+            test_sampler.files = sampler.files[:10]
+            sampler.files = sampler.files[10:]
 
     test_loader = DataLoader(test_sampler, LOCAL_BS)
 
@@ -1182,15 +1214,22 @@ def train(
         decay_shape=decay_shape,
     )
 
-    if decay_curriculum != "none":
-        raw_train_loader = DataLoader(
-            sampler,
-            LOCAL_BS,
+    loader_kw = (
+        dict(num_workers=0, drop_last=True, pin_memory=True)
+        if using_train_shard
+        else dict(
             num_workers=2,
             drop_last=True,
             pin_memory=True,
             prefetch_factor=2,
             persistent_workers=True,
+        )
+    )
+    if decay_curriculum != "none":
+        raw_train_loader = DataLoader(
+            sampler,
+            LOCAL_BS,
+            **loader_kw,
         )
         train_loader = DifficultyCurriculumLoader(
             raw_train_loader,
@@ -1214,11 +1253,7 @@ def train(
         train_loader = data.SynchronizedDataLoader(
             sampler,
             LOCAL_BS,
-            num_workers=2,
-            drop_last=True,
-            pin_memory=True,
-            prefetch_factor=2,
-            persistent_workers=True,
+            **loader_kw,
         )
 
     loss_fn = exp.loss_weighting()
@@ -1233,7 +1268,10 @@ def train(
             else nullcontext()
         )
         with cast:
-            token_loss = m(exp.model_inputs(x), output_ids=y).float()
+            if z_loss and z_loss > 0.0:
+                token_loss = m(exp.model_inputs(x), output_ids=y, z_loss=z_loss).float()
+            else:
+                token_loss = m(exp.model_inputs(x), output_ids=y).float()
         mask = exp.loss_mask(x, y)
         loss = (
             loss_fn.from_loss(token_loss, mask) if loss_fn is not None else token_loss
@@ -1245,11 +1283,18 @@ def train(
                 (token_loss * mask).sum()
                 / (token_bytes[y] * mask).sum().clamp_min(1)
             )
-            lpb = loss_per_byte.item()
-            metrics_dict = {
-                "loss": lpb / math.log(2),
-                "ppl": math.exp(lpb),
-            }
+            if loss_per_byte.is_cuda:
+                # Keep metrics as 0-d CUDA tensors so loggers only sync on log_every steps.
+                metrics_dict = {
+                    "loss": loss_per_byte / math.log(2),
+                    "ppl": torch.exp(loss_per_byte),
+                }
+            else:
+                lpb = loss_per_byte.item()
+                metrics_dict = {
+                    "loss": lpb / math.log(2),
+                    "ppl": math.exp(lpb),
+                }
             if loss_fn is not None:
                 metrics_dict["pos_weight"] = LogCtxLoss(loss_fn.weight)
             metrics_dict.update(exp.metrics(x, y, loss.detach()))
@@ -1260,12 +1305,15 @@ def train(
         if not torch.cuda.is_available():
             return {}
         basem.eval()
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            sample = default_sampler(basem, bpe, length=min(CTX, 256))
-            if isinstance(sample, Sampler):
-                outs = sample.sample_batch(["<|SOH|>"] * 10)
-            else:
-                outs = [sample.sample("<|SOH|>") for _ in range(10)]
+        if sample_eval:
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                sample = default_sampler(basem, bpe, length=min(CTX, 256))
+                if isinstance(sample, Sampler):
+                    outs = sample.sample_batch(["<|SOH|>"] * 10)
+                else:
+                    outs = [sample.sample("<|SOH|>") for _ in range(10)]
+        else:
+            outs = None
 
         state = {"metrics": {}}
         test_loss = 0
@@ -1324,25 +1372,42 @@ def train(
 
         basem.train()
         torch.cuda.empty_cache()
-        return {
-            "outs": "<hr/>".join(outs).replace("\n", "<br/>"),
+        res = {
             "loss": test_loss.item() / math.log(2),
             "ppl": metrics.perplexity(test_loss).item(),
             **state["metrics"],
         }
+        if outs is not None:
+            res["outs"] = "<hr/>".join(outs).replace("\n", "<br/>")
+        return res
 
-    recipe = tch.recipes.TrainAndCall(
-        m,
-        train_fun,
-        test_fun,
-        train_loader,
-        log_every=10,
-        test_every=500,
-        checkpoint=(output_dir or f"model_{model_size}") if rank == 0 else None,
-        trackio_project=f"mylm-{experiment}"
-        if rank == 0 and torch.cuda.is_available()
-        else None,
-    )
+    _orig_trackio_init = trackio.init
+    if output_dir and rank == 0 and torch.cuda.is_available():
+        _run_name = os.path.basename(output_dir.rstrip("/"))
+        if _run_name.startswith("model_"):
+            _run_name = _run_name[len("model_"):]
+        _run_name = _run_name.replace("_", "-")
+
+        def _named_trackio_init(*args, **kwargs):
+            kwargs.setdefault("name", _run_name)
+            return _orig_trackio_init(*args, **kwargs)
+
+        trackio.init = _named_trackio_init
+    try:
+        recipe = tch.recipes.TrainAndCall(
+            m,
+            train_fun,
+            test_fun,
+            train_loader,
+            log_every=int(log_every),
+            test_every=int(test_every),
+            checkpoint=(output_dir or f"model_{model_size}") if rank == 0 else None,
+            trackio_project=f"mylm-{experiment}"
+            if rank == 0 and torch.cuda.is_available()
+            else None,
+        )
+    finally:
+        trackio.init = _orig_trackio_init
 
     opt_cb = FastOptimizerCallback(
         optimizer,
@@ -1369,14 +1434,14 @@ def train(
         )
     recipe.callbacks.add_callbacks(callbacks)
     if torch.cuda.is_available():
-        recipe.test_loop.callbacks.add_callbacks(
-            [
-                tcb.Log("outs", "outs"),
-                tcb.Log("loss", "loss"),
-                tcb.Log("ppl", "ppl"),
-                tcb.Log("topk15_acc", "topk15_acc"),
-            ]
-        )
+        test_cbs = [
+            tcb.Log("loss", "loss"),
+            tcb.Log("ppl", "ppl"),
+            tcb.Log("topk15_acc", "topk15_acc"),
+        ]
+        if sample_eval:
+            test_cbs.insert(0, tcb.Log("outs", "outs"))
+        recipe.test_loop.callbacks.add_callbacks(test_cbs)
     if loss_fn is not None:
         recipe.register("loss_fn", loss_fn)
     recipe.register("experiment", experiment)
@@ -1449,6 +1514,12 @@ if __name__ == "__main__":
     parser.add_argument("--embed-lr", type=float, default=None)
     parser.add_argument("--optimizer", default="muon", choices=["muon", "adamw"])
     parser.add_argument("--clip-grad", type=float, default=1.0)
+    parser.add_argument(
+        "--z-loss",
+        type=float,
+        default=0.0,
+        help="Optional PaLM-style logit z-loss coefficient (e.g. 1e-4) to prevent pre-logit SwiGLU/logit explosion",
+    )
     parser.add_argument("--min-lr-ratio", type=float, default=0.05)
     parser.add_argument(
         "--schedule",
@@ -1528,6 +1599,23 @@ if __name__ == "__main__":
         help="RoPE base frequency theta (default: 10000 from scratch, preserve checkpoint on --resume; e.g. 50000 for ABF context extension to ctx=2048)",
     )
     parser.add_argument("--test-dir")
+    parser.add_argument(
+        "--test-every",
+        type=int,
+        default=500,
+        help="Evaluation & checkpoint frequency in microbatches (default: 500)",
+    )
+    parser.add_argument(
+        "--log-every",
+        type=int,
+        default=10,
+        help="Training metric log frequency in microbatches (default: 10)",
+    )
+    parser.add_argument(
+        "--no-sample-eval",
+        action="store_true",
+        help="Skip slow autoregressive text sampling during periodic test_fun evaluations",
+    )
     args = parser.parse_args()
 
     if not args.bpe and not args.pretrained and not args.resume:
@@ -1563,6 +1651,10 @@ if __name__ == "__main__":
         curriculum_hard_band=args.curriculum_hard_band,
         curriculum_easy_band=args.curriculum_easy_band,
         curriculum_split=args.curriculum_split,
+        z_loss=args.z_loss,
+        test_every=args.test_every,
+        log_every=args.log_every,
+        sample_eval=not args.no_sample_eval,
     )
 
     if torch.cuda.is_available():

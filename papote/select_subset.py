@@ -238,29 +238,10 @@ def load_checkpoint_model_and_bpe(
     bpe_path: str | None = None,
     device: torch.device | None = None,
 ):
-    """Load a ``papote.train`` checkpoint (handling ``_orig_mod.`` prefixes) + its BPE."""
-    import __main__
-    from papote.train import LogCtxLoss
+    """Load any Papote checkpoint (``.pth`` or compact ``_bf16.pt``) + its BPE."""
+    from papote.model import load_checkpoint
 
-    if not hasattr(__main__, "LogCtxLoss"):
-        __main__.LogCtxLoss = LogCtxLoss
-
-    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-    if bpe_path is not None:
-        bpe = BPE.load(bpe_path)
-    elif "bpe" in ckpt:
-        bpe = BPE()
-        bpe.load_state_dict(ckpt["bpe"])
-    else:
-        raise ValueError("Checkpoint has no embedded 'bpe'; please pass --bpe")
-
-    model = transformer_from_checkpoint(ckpt)
-    state = {k.replace("_orig_mod.", ""): v for k, v in ckpt["model"].items()}
-    model.load_state_dict(state, strict=True)
-    if device is None:
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = model.to(device).eval()
-    return model, bpe, ckpt
+    return load_checkpoint(checkpoint_path, bpe_path=bpe_path, device=device, return_ckpt=True)
 
 
 def main():

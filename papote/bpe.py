@@ -13,6 +13,9 @@ class BPE:
     def vocab(self):
         return self.tokenizer.get_vocab()
 
+    def vocab_size(self) -> int:
+        return int(self.tokenizer.get_vocab_size())
+
     @staticmethod
     def load(directory):
         self = BPE()
