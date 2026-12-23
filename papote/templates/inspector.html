@@ -1,0 +1,433 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Papote // Model Inspector</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='inspector.css') }}" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <span class="brand-title">PAPOTE</span>
+      <span class="brand-sub">MODEL INSPECTOR</span>
+    </div>
+
+    <div class="ckpt-bar">
+      <select id="ckpt-select" title="Discovered local checkpoints"></select>
+      <input id="ckpt-custom" type="text" placeholder="or custom path (.pt / .pth)..." />
+      <select id="device-select" title="Target device">
+        <option value="auto">auto</option>
+        <option value="cuda">cuda</option>
+        <option value="cpu">cpu</option>
+      </select>
+      <button id="btn-load-ckpt" class="btn btn-primary">Load</button>
+    </div>
+
+    <div class="topbar-right">
+      <div id="model-pills" class="pill-strip">
+        <span class="pill pill-muted">No model loaded</span>
+      </div>
+      <button id="btn-theme" class="btn btn-ghost" title="Toggle Dark Lab / Light Editorial theme">☀</button>
+    </div>
+  </header>
+
+  <nav class="tabbar" role="tablist">
+    <button class="tab active" data-tab="gen"><span class="tab-k">1</span>Generate &amp; Token X-Ray</button>
+    <button class="tab" data-tab="attn"><span class="tab-k">2</span>Attention, Gates &amp; Logit Lens</button>
+    <button class="tab" data-tab="dla"><span class="tab-k">3</span>Direct Logit Attribution</button>
+    <button class="tab" data-tab="probes"><span class="tab-k">4</span>Soul Probes v2 &amp; Vibe Lab</button>
+    <button class="tab" data-tab="anatomy"><span class="tab-k">5</span>Model Anatomy &amp; Eval</button>
+    <div id="toast-bar" class="toast-inline"></div>
+  </nav>
+
+  <main class="workspace">
+    <!-- =================================================================== -->
+    <!-- TAB 1: GENERATE & TOKEN X-RAY                                       -->
+    <!-- =================================================================== -->
+    <section id="tab-gen" class="tab-panel active">
+      <div class="gen-grid">
+        <aside class="panel controls-rail">
+          <div class="panel-head">
+            <h2>Prompt &amp; Sampler</h2>
+            <span class="hint">Ctrl+Enter to run</span>
+          </div>
+
+          <div id="prompt-presets" class="chip-row"></div>
+
+          <textarea id="gen-prompt" rows="6" placeholder="Entrez un début de texte en français...">Elle posa sa tasse sur la table sans le regarder.
+- Tu savais depuis le début, n'est-ce pas ?</textarea>
+
+          <div class="btn-row">
+            <button id="btn-gen" class="btn btn-primary">Generate</button>
+            <button id="btn-stop" class="btn btn-danger" disabled>Stop</button>
+            <button id="btn-continue" class="btn btn-secondary" title="Copy generated output into prompt">Continue</button>
+            <button id="btn-clear" class="btn btn-ghost">Clear</button>
+          </div>
+
+          <div class="slider-group">
+            <label>
+              <span>Temperature <small>(0 = greedy)</small></span>
+              <strong id="val-temp">0.80</strong>
+            </label>
+            <input id="sl-temp" type="range" min="0" max="2.0" step="0.02" value="0.80" />
+
+            <label><span>Top-P (nucleus)</span><strong id="val-topp">0.92</strong></label>
+            <input id="sl-topp" type="range" min="0.10" max="1.00" step="0.01" value="0.92" />
+
+            <label><span>Top-K <small>(0 = off)</small></span><strong id="val-topk">50</strong></label>
+            <input id="sl-topk" type="range" min="0" max="200" step="1" value="50" />
+
+            <label><span>Repeat Penalty</span><strong id="val-rep">1.00</strong></label>
+            <input id="sl-rep" type="range" min="1.00" max="1.40" step="0.02" value="1.00" />
+
+            <label><span>Prompt CFG <small>(1.0 = off)</small></span><strong id="val-cfg">1.0</strong></label>
+            <input id="sl-cfg" type="range" min="1.0" max="5.0" step="0.1" value="1.0" />
+
+            <label><span>Max New Tokens</span><strong id="val-maxtok">180</strong></label>
+            <input id="sl-maxtok" type="range" min="16" max="512" step="8" value="180" />
+          </div>
+
+          <div class="inline-opts">
+            <label class="field-sm">
+              <span>Seed</span>
+              <input id="inp-seed" type="number" placeholder="random" />
+            </label>
+            <label class="check-row"><input id="chk-soh" type="checkbox" checked /> Prepend <code>&lt;|SOH|&gt;</code></label>
+            <label class="check-row"><input id="chk-save" type="checkbox" /> Save to <code>generated/</code></label>
+          </div>
+
+          <details class="saved-box" open>
+            <summary>Saved Generations (<span id="saved-count">{{ saved_files|length }}</span>)</summary>
+            <ul id="saved-list" class="saved-list">
+              {% for filename in saved_files %}
+              <li><a href="generated/{{ filename }}" target="_blank">{{ filename }}</a></li>
+              {% endfor %}
+            </ul>
+          </details>
+        </aside>
+
+        <section class="panel token-stage">
+          <div class="stage-bar">
+            <div class="seg-group" id="color-mode-group">
+              <button class="seg active" data-cmode="prob">Probability</button>
+              <button class="seg" data-cmode="entropy">Entropy</button>
+              <button class="seg" data-cmode="bpb">UTF-8 BPB</button>
+              <button class="seg" data-cmode="plain">Plain</button>
+            </div>
+            <div class="stage-actions">
+              <button id="btn-gen-to-attn" class="btn btn-sm btn-secondary">Inspect in Attention →</button>
+              <button id="btn-gen-to-dla" class="btn btn-sm btn-secondary">Send to DLA →</button>
+            </div>
+          </div>
+
+          <div id="gen-stats" class="kpi-strip">
+            <div class="kpi"><span>Tokens</span><strong id="st-toks">0</strong></div>
+            <div class="kpi"><span>Speed</span><strong id="st-tps">—</strong></div>
+            <div class="kpi"><span>Mean BPB</span><strong id="st-bpb">—</strong></div>
+            <div class="kpi"><span>Mean H (bits)</span><strong id="st-ent">—</strong></div>
+            <div class="kpi"><span>rep4%</span><strong id="st-rep4">—</strong></div>
+            <div class="kpi"><span>dist3</span><strong id="st-dist3">—</strong></div>
+            <div class="kpi"><span>nw4%</span><strong id="st-nw4">—</strong></div>
+            <div class="kpi"><span>Seed</span><strong id="st-seed">—</strong></div>
+          </div>
+
+          <div id="token-stream" class="token-stream">
+            <div class="empty-hint">Click <strong>Generate</strong> (or press <code>Ctrl+Enter</code>). Every prompt &amp; generated token is clickable to inspect its top-10 probabilities, force a counterfactual branch, or jump straight into Attention / DLA X-Ray.</div>
+          </div>
+          <div id="color-legend" class="legend-bar"></div>
+        </section>
+
+        <aside class="panel token-drawer">
+          <div class="panel-head">
+            <h2>Token Inspector</h2>
+            <span id="ti-badge" class="pill pill-muted">Click any token</span>
+          </div>
+          <div id="token-inspector-body" class="ti-body">
+            <p class="muted">Click any token in the stream to view:</p>
+            <ul class="muted small-list">
+              <li>Exact probability, surprisal, entropy, rank &amp; UTF-8 BPB</li>
+              <li>Top-10 next-token candidates</li>
+              <li><strong>Click any alternative token</strong> to fork &amp; continue generation from that counterfactual branch!</li>
+              <li>One-click jump to Attention, Gates &amp; DLA at that exact position</li>
+            </ul>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- TAB 2: ATTENTION, GATES & LOGIT LENS                                -->
+    <!-- =================================================================== -->
+    <section id="tab-attn" class="tab-panel">
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Prompt X-Ray — Attention Maps, Qwen/Santa Gates &amp; Exact Logit Lens</h2>
+          <div class="btn-row-inline">
+            <label class="check-row"><input id="attn-soh" type="checkbox" checked /> Prepend <code>&lt;|SOH|&gt;</code></label>
+            <button id="btn-trace" class="btn btn-primary">Trace Prompt</button>
+          </div>
+        </div>
+        <textarea id="attn-prompt" rows="3" placeholder="Paste any French prompt to trace attention, gates, and exact layer-by-layer logit lens...">Paul pose ses clés sur la table et sort. Marie les range dans le tiroir. Quand Paul revient, il cherche d'abord</textarea>
+        <div class="ribbon-wrap">
+          <div class="sub-label">Click any token to set query position (<span id="attn-pos-lbl">—</span>). Shading shows per-token UTF-8 BPB surprisal:</div>
+          <div id="attn-token-ribbon" class="token-ribbon"></div>
+        </div>
+      </div>
+
+      <div class="two-col">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Layer × Head Gate Matrix</h2>
+            <div class="seg-group" id="gate-view-group">
+              <button class="seg active" data-gview="combined">σ(g)·σ(p)</button>
+              <button class="seg" data-gview="qwen">Qwen σ(g)</button>
+              <button class="seg" data-gview="post">Santa σ(p)</button>
+            </div>
+          </div>
+          <div class="sub-label">Click any <code>(Layer, Head)</code> cell to inspect its attention pattern on the right:</div>
+          <div id="gate-heatmap-wrap" class="svg-box"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2 id="attn-head-title">Head Attention Pattern</h2>
+            <span id="attn-head-meta" class="pill pill-accent">—</span>
+          </div>
+          <div id="attn-text-heat" class="attn-text-heat"></div>
+          <div id="attn-top-bars" class="bar-list"></div>
+        </div>
+      </div>
+
+      <div class="two-col-wide">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Exact Running Logit Lens (Zero Final RMSNorm)</h2>
+            <span id="lens-next-lbl" class="pill pill-muted">—</span>
+          </div>
+          <div class="table-wrap">
+            <table id="lens-table" class="data-table">
+              <thead>
+                <tr><th>Sublayer</th><th>α_final</th><th>‖α·f‖</th><th>H (bits)</th><th>P(actual)</th><th>Top-5 Predicted Next Tokens</th></tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Final Top-12 Next-Token Distribution</h2>
+            <span class="hint">at query position</span>
+          </div>
+          <div id="attn-next-topk" class="bar-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- TAB 3: DIRECT LOGIT ATTRIBUTION (DLA)                               -->
+    <!-- =================================================================== -->
+    <section id="tab-dla" class="tab-panel">
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Exact Direct Logit Attribution (DLA)</h2>
+          <span class="hint">Decomposes logit(good) − logit(bad) into every sublayer &amp; individual attention head</span>
+        </div>
+        <div id="dla-presets" class="chip-row"></div>
+        <div class="dla-form">
+          <textarea id="dla-prompt" rows="3">Paul pose ses clés sur la table et sort. Marie les range dans le tiroir. Quand Paul revient, il cherche d'abord</textarea>
+          <div class="dla-targets">
+            <label class="field">
+              <span>Target Good (include leading space if needed)</span>
+              <input id="dla-good" type="text" value=" sur" />
+            </label>
+            <label class="field">
+              <span>Target Bad <small>(blank = centered vs vocab mean)</small></span>
+              <input id="dla-bad" type="text" value=" dans" />
+            </label>
+            <div class="dla-go">
+              <label class="check-row"><input id="dla-soh" type="checkbox" checked /> Prepend <code>&lt;|SOH|&gt;</code></label>
+              <button id="btn-run-dla" class="btn btn-primary">Run Exact DLA</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="dla-results" class="hidden">
+        <div id="dla-kpis" class="kpi-strip panel"></div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Sublayer Contribution Waterfall</h2>
+            <span id="dla-metric-lbl" class="pill pill-accent">—</span>
+          </div>
+          <div id="dla-waterfall" class="svg-box"></div>
+        </div>
+
+        <div class="two-col">
+          <div class="panel">
+            <div class="panel-head"><h2>Top 5 Boosting Heads (+good)</h2></div>
+            <div id="dla-boosters" class="head-cards"></div>
+          </div>
+          <div class="panel">
+            <div class="panel-head"><h2>Top 5 Inhibiting Heads (+bad)</h2></div>
+            <div id="dla-inhibitors" class="head-cards"></div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head"><h2>Sublayer Logit Lens Table</h2></div>
+          <div class="table-wrap">
+            <table id="dla-table" class="data-table">
+              <thead><tr><th>Sublayer</th><th>α_final</th><th>DLA Δ</th><th>P(good)</th><th>P(bad)</th><th>Top-3 Logit Lens</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- TAB 4: SOUL PROBES v2 & VIBE LAB                                    -->
+    <!-- =================================================================== -->
+    <section id="tab-probes" class="tab-panel">
+      <div class="panel subtab-bar">
+        <div class="seg-group" id="probe-subtabs">
+          <button class="seg active" data-psub="pairs">40 Minimal Pairs (Log-Prob)</button>
+          <button class="seg" data-psub="open">60 Open-Ended Probes</button>
+          <button class="seg" data-psub="vibe">8 Vibe Scenes + 2 Greedy Anti-Loop</button>
+        </div>
+        <div id="probe-sub-actions">
+          <button id="btn-run-pairs" class="btn btn-primary">Run All 40 Minimal Pairs</button>
+        </div>
+      </div>
+
+      <!-- Sub-panel A: 40 Minimal Pairs -->
+      <div id="psub-pairs" class="psub-panel active">
+        <div id="pairs-kpis" class="kpi-strip panel hidden"></div>
+
+        <div class="two-col">
+          <div class="panel">
+            <div class="panel-head"><h2>Active Model vs Canonical References (Qwen3.5 / Qwen3 / SmolLM2)</h2></div>
+            <div id="pairs-ref-chart" class="svg-box"></div>
+          </div>
+          <div class="panel">
+            <div class="panel-head"><h2>Per-Axis Breakdown (Click Axis to Filter)</h2></div>
+            <div id="pairs-axes" class="axis-grid"></div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2>All 40 Minimal-Pair Contrasts</h2>
+            <div class="btn-row-inline">
+              <span id="pairs-filter-lbl" class="pill pill-muted">Showing: All 40</span>
+              <button id="btn-pairs-show-all" class="btn btn-sm btn-ghost">Show All</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table id="pairs-table" class="data-table">
+              <thead><tr><th>Status</th><th>Axis</th><th>Probe</th><th>Best Good vs Best Bad</th><th>Margin Δ</th><th>Action</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- Sub-panel B: 60 Open-Ended Probes -->
+      <div id="psub-open" class="psub-panel">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Open-Ended Probe Suites (60 Audited French Prompts)</h2>
+            <div class="btn-row-inline">
+              <button id="btn-run-suite" class="btn btn-primary">Run Active Suite</button>
+            </div>
+          </div>
+          <div id="open-suite-chips" class="chip-row"></div>
+          <div id="open-probe-cards" class="probe-cards"></div>
+        </div>
+      </div>
+
+      <!-- Sub-panel C: 8 Vibe Scenes + 2 Greedy -->
+      <div id="psub-vibe" class="psub-panel">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Long Narrative / Dialogue Vibe Scenes &amp; Greedy Anti-Loop Checks</h2>
+            <div class="btn-row-inline">
+              <button id="btn-run-vibe-all" class="btn btn-primary">Run All 8 Scenes + 2 Greedy</button>
+            </div>
+          </div>
+          <div id="vibe-summary" class="kpi-strip hidden"></div>
+          <div id="vibe-cards" class="probe-cards"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- TAB 5: MODEL ANATOMY & EVAL                                         -->
+    <!-- =================================================================== -->
+    <section id="tab-anatomy" class="tab-panel">
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Live Canonical French BPB &amp; Calibration Evaluator</h2>
+          <div class="btn-row-inline">
+            <button id="btn-eval-512" class="btn btn-primary">Run ev512 (~1s)</button>
+            <button id="btn-eval-2048" class="btn btn-secondary">Run EV2048 (~4s)</button>
+          </div>
+        </div>
+        <div id="eval-live-kpis" class="kpi-strip hidden"></div>
+        <div class="table-wrap">
+          <table id="ref-leaderboard" class="data-table">
+            <thead>
+              <tr><th>Model</th><th>Params</th><th>ev512 c3</th><th>EV2048 c3</th><th>EV2048 u2</th><th>Calib Gap</th><th>Pairs (40)</th><th>Soul (24)</th><th>vibe rep4</th><th>nw4%</th></tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="two-col">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Dense Residual Routing Matrix (<code>dense_alphas</code>)</h2>
+            <button id="btn-reload-gates" class="btn btn-sm btn-ghost">Refresh</button>
+          </div>
+          <div id="dense-heatmap" class="svg-box"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h2>Weight-Space Gates &amp; Canon Anatomy</h2></div>
+          <div class="table-wrap">
+            <table id="gates-table" class="data-table">
+              <thead>
+                <tr><th>L</th><th>Wg eRk</th><th>r80</th><th>Diag%</th><th>R²(Q/K/V/O)%</th><th>w_go eRk</th><th>b_go open</th><th>Canon past SA/MLP</th></tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div class="two-col">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Residual Norms &amp; Positional BPB Curve</h2>
+            <button id="btn-run-norms" class="btn btn-sm btn-secondary">Run Norms on ev512</button>
+          </div>
+          <div id="norms-body" class="diag-body"><div class="empty-hint">Click <strong>Run Norms on ev512</strong> to measure per-layer SA/MLP update RMS, norm-confidence correlations, and positional BPB (pos 0..511).</div></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head">
+            <h2>RoPE Phantom-Gradient X-Ray</h2>
+            <button id="btn-run-rope" class="btn btn-sm btn-secondary">Run RoPE X-Ray</button>
+          </div>
+          <div id="rope-body" class="diag-body"><div class="empty-hint">Click <strong>Run RoPE X-Ray</strong> to compute exact phantom gradients ∂(−L)/∂φ, tangential vs radial energy, frequency octaves, and relative-distance bias.</div></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="{{ url_for('static', filename='inspector.js') }}"></script>
+</body>
+</html>
