@@ -555,6 +555,97 @@ textarea {
   border-radius: 3px;
 }
 
+.head-stat-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 8px;
+}
+
+.attn-subbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.link-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 9px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.link-chip {
+  appearance: none;
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--ink);
+  cursor: pointer;
+}
+.link-chip:hover { border-color: var(--accent); color: var(--accent); }
+.link-chip b { color: var(--accent); }
+
+.viz-stage {
+  width: 100%;
+  overflow-x: auto;
+  padding: 4px 0;
+}
+
+.gallery-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 8px;
+}
+.gallery-card {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 8px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  transition: border-color 0.12s, transform 0.1s;
+}
+.gallery-card:hover { border-color: var(--border-hi); transform: translateY(-1px); }
+.gallery-card.selected { border: 2px solid var(--accent); background: var(--accent-dim); }
+.gallery-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-family: var(--mono);
+  font-size: 11px;
+}
+.gallery-canvas {
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  border-radius: 4px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  image-rendering: pixelated;
+}
+.gallery-foot {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.arc-tok { cursor: pointer; font-family: var(--mono); font-size: 11.5px; }
+.arc-tok:hover { fill: var(--accent); font-weight: 700; }
+.arc-line { pointer-events: none; transition: opacity 0.1s; }
+
 /* --- Tables --- */
 .table-wrap { overflow-x: auto; max-height: 520px; overflow-y: auto; }
 .data-table {

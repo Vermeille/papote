@@ -521,6 +521,94 @@ def stream_generate_rich(
     }
 
 
+def _summarize_head_attention(aw_h: np.ndarray, has_soh: bool) -> dict:
+    """Compute behavior fingerprint (sink/prev/self/local/long%, entropy, role, top links) for one head."""
+    t_len = int(aw_h.shape[0])
+    if t_len <= 1:
+        return {
+            "sink_pct": 100.0,
+            "self_pct": 100.0,
+            "prev_pct": 0.0,
+            "local_pct": 0.0,
+            "long_pct": 0.0,
+            "entropy_bits": 0.0,
+            "mean_dist": 0.0,
+            "role": "Self",
+            "top_links": [],
+        }
+
+    # Evaluate over rows i >= 1 (row 0 trivially attends 100% to pos 0)
+    rows = aw_h[1:]  # (T-1, T)
+    sink = float(rows[:, 0].mean() * 100.0)
+    diag = np.diag(aw_h)[1:]
+    self_pct = float(diag.mean() * 100.0)
+    prev_start = 2 if (has_soh and t_len > 2) else 1
+    prev_vals = np.array([aw_h[i, i - 1] for i in range(prev_start, t_len)], dtype=np.float64)
+    prev_pct = float(prev_vals.mean() * 100.0) if len(prev_vals) else 0.0
+
+    k_start = 1 if has_soh else 0
+    local_acc, long_acc, dist_acc, w_acc = 0.0, 0.0, 0.0, 0.0
+    n_rows = max(1, t_len - 1)
+    for i in range(1, t_len):
+        for j in range(k_start, i + 1):
+            w = float(aw_h[i, j])
+            d = i - j
+            if 1 <= d <= 4:
+                local_acc += w
+            elif d >= 5:
+                long_acc += w
+            dist_acc += d * w
+            w_acc += w
+
+    local_pct = float(local_acc / n_rows * 100.0)
+    long_pct = float(long_acc / n_rows * 100.0)
+    mean_dist = float(dist_acc / max(w_acc, 1e-8))
+
+    p_clip = np.clip(rows, 1e-12, 1.0)
+    ent_bits = float((-(rows * np.log(p_clip)).sum(axis=-1) / LN2).mean())
+
+    # Top non-BOS, non-self (when possible) strongest links across the prompt
+    cands = []
+    for i in range(1, t_len):
+        for j in range(k_start, i):
+            w = float(aw_h[i, j])
+            if w >= 0.08:
+                cands.append((w, i, j))
+    if not cands:
+        for i in range(1, t_len):
+            j = int(np.argmax(aw_h[i, : i + 1]))
+            cands.append((float(aw_h[i, j]), i, j))
+    cands.sort(reverse=True)
+    top_links = [{"q": q, "k": k, "w": round(w, 3)} for w, q, k in cands[:6]]
+
+    if sink >= 55.0:
+        role = "BOS sink"
+    elif prev_pct >= 38.0:
+        role = "Prev-tok"
+    elif self_pct >= 40.0:
+        role = "Self"
+    elif long_pct >= 25.0:
+        role = "Long-range"
+    elif local_pct >= 45.0:
+        role = "Local"
+    elif ent_bits <= 1.8:
+        role = "Focused"
+    else:
+        role = "Mixed"
+
+    return {
+        "sink_pct": round(sink, 1),
+        "self_pct": round(self_pct, 1),
+        "prev_pct": round(prev_pct, 1),
+        "local_pct": round(local_pct, 1),
+        "long_pct": round(long_pct, 1),
+        "entropy_bits": round(ent_bits, 2),
+        "mean_dist": round(mean_dist, 1),
+        "role": role,
+        "top_links": top_links,
+    }
+
+
 @torch.no_grad()
 def trace_prompt_xray(
     model: Transformer,
@@ -530,13 +618,18 @@ def trace_prompt_xray(
     query_pos: int | None = None,
     prepend_soh: bool = True,
     topk_lens: int = 5,
+    max_matrix_len: int = 128,
 ) -> dict:
     """Single-forward mechanistic X-ray of a prompt at any chosen token position.
 
     Returns:
       - ``tokens``: per-token surprisal, entropy, UTF-8 BPB, prob, top-1 prediction
       - ``query_pos``: active inspected position (defaults to last token)
-      - ``attn_weights``: ``[L][H][seq_len]`` attention distribution at ``query_pos``
+      - ``attn_weights``: ``[L][H][query_pos+1]`` outgoing attention distribution at ``query_pos``
+      - ``attn_matrix``: ``[L][H]`` compact lower-triangular causal attention matrices
+      - ``attn_matrix_offset``: starting token index of ``attn_matrix`` (0 when ``seq_len <= max_matrix_len``)
+      - ``head_stats``: ``[L][H]`` behavior fingerprints (sink/prev/self/local/long%, entropy, role, top links)
+      - ``head_out_norms``: ``[L][H]`` weighted L2 norm of each head's residual output at ``query_pos``
       - ``qwen_gates``: ``[L][H]`` mean ``sigmoid(g)`` at ``query_pos`` (or ``None``)
       - ``post_gates``: ``[L][H]`` mean ``sigmoid(att @ W_go + b_go)`` at ``query_pos`` (or ``None``)
       - ``logit_lens``: exact cumulative sublayer predictions (`emb`, `L0.SA`, `L0.MLP`, ...)
@@ -556,9 +649,14 @@ def trace_prompt_xray(
         ids = [soh] if soh is not None else [0]
     seq_len = len(ids)
     q_idx = (seq_len - 1) if query_pos is None else max(0, min(seq_len - 1, int(query_pos)))
+    mat_off = max(0, seq_len - max_matrix_len)
 
+    d_model = int(model.token_embedding.hidden_size)
     n_l = len(model.transformer_blocks)
     attn_out: list[list[list[float]]] = [[] for _ in range(n_l)]
+    attn_matrix: list[list[list[list[float]]]] = [[] for _ in range(n_l)]
+    head_stats: list[list[dict]] = [[] for _ in range(n_l)]
+    head_out_norms: list[list[float]] = [[] for _ in range(n_l)]
     sg_out: list[list[float]] | None = [[] for _ in range(n_l)] if model.gate_mode == "elementwise" else None
     sp_out: list[list[float]] | None = [[] for _ in range(n_l)] if model.post_gate == "feat64" else None
 
@@ -607,10 +705,29 @@ def trace_prompt_xray(
                 else:
                     gated = att
 
+                aw_cpu = aw[0].detach().cpu().numpy()  # (nh, l, l)
                 attn_out[layer_idx] = [
-                    [round(float(w), 4) for w in aw[0, hi, q_idx, : q_idx + 1].detach().cpu().tolist()]
+                    [round(float(w), 4) for w in aw_cpu[hi, q_idx, : q_idx + 1].tolist()]
                     for hi in range(nh)
                 ]
+                sub_len = l - mat_off
+                attn_matrix[layer_idx] = [
+                    [
+                        [round(float(w), 3) for w in aw_cpu[hi, mat_off + r, mat_off : mat_off + r + 1].tolist()]
+                        for r in range(sub_len)
+                    ]
+                    for hi in range(nh)
+                ]
+                head_stats[layer_idx] = [_summarize_head_attention(aw_cpu[hi], has_soh) for hi in range(nh)]
+
+                # Per-head residual output norm at q_idx: ||Wo[:, h, :] @ gated[0, h, q_idx, :]||
+                wo = mod.fc.weight.detach().float().view(d_model, nh, hdv)
+                h_norms = [
+                    round(float(torch.matmul(wo[:, hi, :], gated[0, hi, q_idx, :].float()).norm().item()), 3)
+                    for hi in range(nh)
+                ]
+                head_out_norms[layer_idx] = h_norms
+
                 if sg is not None and sg_out is not None:
                     sg_out[layer_idx] = [round(float(v), 4) for v in sg[0, :, q_idx, :].float().mean(-1).detach().cpu().tolist()]
                 if sp is not None and sp_out is not None:
@@ -713,6 +830,10 @@ def trace_prompt_xray(
         "num_layers": n_l,
         "num_heads": int(model.transformer_blocks[0].sa.num_heads),
         "attn_weights": attn_out,
+        "attn_matrix": attn_matrix,
+        "attn_matrix_offset": mat_off,
+        "head_stats": head_stats,
+        "head_out_norms": head_out_norms,
         "qwen_gates": sg_out,
         "post_gates": sp_out,
         "logit_lens": logit_lens,

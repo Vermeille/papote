@@ -132,6 +132,16 @@ def test_inspector_tracing_streaming_and_dense_matrix(inspector_client):
     assert tr["num_layers"] == 2
     assert tr["num_heads"] == 4
     assert len(tr["attn_weights"]) == 2
+    assert len(tr["attn_matrix"]) == 2
+    assert len(tr["attn_matrix"][0]) == 4
+    assert len(tr["attn_matrix"][0][0]) == tr["seq_len"]
+    # Causal lower-triangular check: row r has length r+1 and sums to ~1.0
+    for r, row in enumerate(tr["attn_matrix"][0][0]):
+        assert len(row) == r + 1
+        assert sum(row) == pytest.approx(1.0, abs=1e-2)
+    assert len(tr["head_stats"]) == 2 and len(tr["head_stats"][0]) == 4
+    assert "role" in tr["head_stats"][0][0] and "long_pct" in tr["head_stats"][0][0]
+    assert len(tr["head_out_norms"]) == 2 and len(tr["head_out_norms"][0]) == 4
     assert len(tr["qwen_gates"]) == 2
     assert len(tr["post_gates"]) == 2
     assert len(tr["logit_lens"]) == 1 + 2 * 2

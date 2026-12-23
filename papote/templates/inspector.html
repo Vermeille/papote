@@ -179,25 +179,60 @@
       <div class="two-col">
         <div class="panel">
           <div class="panel-head">
-            <h2>Layer × Head Gate Matrix</h2>
+            <h2>Layer × Head Matrix</h2>
             <div class="seg-group" id="gate-view-group">
               <button class="seg active" data-gview="combined">σ(g)·σ(p)</button>
               <button class="seg" data-gview="qwen">Qwen σ(g)</button>
               <button class="seg" data-gview="post">Santa σ(p)</button>
+              <button class="seg" data-gview="long">Long%</button>
+              <button class="seg" data-gview="norm">‖o_h‖</button>
+              <button class="seg" data-gview="sharp">Sharp</button>
             </div>
           </div>
-          <div class="sub-label">Click any <code>(Layer, Head)</code> cell to inspect its attention pattern on the right:</div>
+          <div class="sub-label">Click any <code>(Layer, Head)</code> cell to inspect what it attends to:</div>
           <div id="gate-heatmap-wrap" class="svg-box"></div>
         </div>
 
         <div class="panel">
           <div class="panel-head">
-            <h2 id="attn-head-title">Head Attention Pattern</h2>
+            <div class="btn-row-inline">
+              <h2 id="attn-head-title">Head Attention Pattern</h2>
+              <span id="attn-head-role" class="pill pill-muted">—</span>
+            </div>
             <span id="attn-head-meta" class="pill pill-accent">—</span>
+          </div>
+          <div id="attn-head-stats" class="head-stat-strip"></div>
+          <div class="attn-subbar">
+            <div class="seg-group" id="attn-dir-group">
+              <button class="seg active" data-adir="out">Outgoing (from pos)</button>
+              <button class="seg" data-adir="in">Incoming (to pos)</button>
+            </div>
+            <label class="check-row"><input id="chk-hide-bos" type="checkbox" /> Hide BOS sink (p0)</label>
           </div>
           <div id="attn-text-heat" class="attn-text-heat"></div>
           <div id="attn-top-bars" class="bar-list"></div>
+          <div id="attn-top-links" class="link-strip"></div>
         </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <div class="btn-row-inline">
+            <h2>Full Head Attention Explorer</h2>
+            <div class="seg-group" id="attn-viz-group">
+              <button class="seg active" data-aviz="matrix">Q×K Causal Matrix</button>
+              <button class="seg" data-aviz="arcs">Attention Arcs (BertViz)</button>
+              <button class="seg" data-aviz="gallery">All Heads Gallery</button>
+            </div>
+          </div>
+          <div class="btn-row-inline" id="attn-viz-controls">
+            <span id="attn-hover-readout" class="pill pill-muted">Hover cells or tokens to inspect weights</span>
+            <label class="check-row hidden" id="lbl-multi-head"><input id="chk-multi-head" type="checkbox" /> Overlay all heads in layer</label>
+          </div>
+        </div>
+        <div id="attn-gallery-filters" class="chip-row hidden"></div>
+        <div id="attn-arcs-legend" class="chip-row hidden"></div>
+        <div id="attn-viz-stage" class="viz-stage"></div>
       </div>
 
       <div class="two-col-wide">

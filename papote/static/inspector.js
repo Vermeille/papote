@@ -11,6 +11,13 @@ const APP = {
   traceData: null,
   gateView: "combined",
   selectedHead: { layer: 0, head: 0 },
+  attnDir: "out",
+  hideBos: false,
+  attnViz: "matrix",
+  multiHeadArcs: false,
+  arcHover: null,
+  galleryRoleFilter: "All",
+  galleryLayerFilter: "All",
   pairsData: null,
   pairsAxisFilter: null,
   activeOpenSuite: "psychology_depth",
@@ -489,11 +496,14 @@ function renderTrace(d) {
     rib.appendChild(el);
   });
 
-  // 2. Gate Heatmap (L x H)
+  // 2. Layer x Head Matrix
   renderGateHeatmap(d);
 
-  // 3. Attention over text for selected (layer, head)
+  // 3. Selected head text heat + stats + top links
   renderSelectedHeadAttn(d);
+
+  // 4. Full Head Attention Explorer (Matrix / Arcs / Gallery)
+  renderHeadAttentionViz(d);
 
   // 4. Exact Logit Lens table
   const act = d.actual_next;
@@ -538,18 +548,47 @@ function renderTrace(d) {
     .join("");
 }
 
-function gateVal(d, l, h) {
+const HEAD_COLORS = [
+  "#2dd4bf", "#60a5fa", "#a78bfa", "#f472b6", "#fbbf24", "#34d399",
+  "#fb7185", "#38bdf8", "#c084fc", "#facc15", "#4ade80", "#f97316",
+  "#22d3ee", "#818cf8", "#e879f9", "#a3e635",
+];
+
+function roleBadgeClass(role) {
+  if (role === "Long-range" || role === "Focused") return "pill-accent";
+  if (role === "BOS sink") return "pill-warn";
+  if (role === "Prev-tok" || role === "Local") return "pill-good";
+  return "pill-muted";
+}
+
+function gateCellMetric(d, l, h) {
   const sg = d.qwen_gates ? d.qwen_gates[l][h] : null;
   const sp = d.post_gates ? d.post_gates[l][h] : null;
-  if (APP.gateView === "qwen") return sg ?? 1.0;
-  if (APP.gateView === "post") return sp ?? 1.0;
-  return (sg ?? 1.0) * (sp ?? 1.0);
+  const st = d.head_stats?.[l]?.[h];
+  const nrm = d.head_out_norms?.[l]?.[h] ?? 0;
+  if (APP.gateView === "qwen") return { val: sg ?? 1.0, norm: sg ?? 1.0, lbl: (sg ?? 1.0).toFixed(2), rgb: "45, 212, 191" };
+  if (APP.gateView === "post") return { val: sp ?? 1.0, norm: sp ?? 1.0, lbl: (sp ?? 1.0).toFixed(2), rgb: "45, 212, 191" };
+  if (APP.gateView === "long") {
+    const v = st ? st.long_pct : 0;
+    return { val: v, norm: Math.min(1, v / 65), lbl: `${Math.round(v)}%`, rgb: "167, 139, 250" };
+  }
+  if (APP.gateView === "norm") {
+    const maxN = Math.max(0.1, ...(d.head_out_norms || [[1]]).flat());
+    return { val: nrm, norm: Math.min(1, nrm / maxN), lbl: nrm.toFixed(1), rgb: "96, 165, 250" };
+  }
+  if (APP.gateView === "sharp") {
+    const ent = st ? st.entropy_bits : 3.0;
+    const sh = 1.0 / (1.0 + ent);
+    return { val: sh, norm: Math.min(1, sh * 1.6), lbl: `${ent.toFixed(1)}b`, rgb: "52, 211, 153" };
+  }
+  const comb = (sg ?? 1.0) * (sp ?? 1.0);
+  return { val: comb, norm: comb, lbl: comb.toFixed(2), rgb: "45, 212, 191" };
 }
 
 function renderGateHeatmap(d) {
   const L = d.num_layers;
   const H = d.num_heads;
-  const cw = 40;
+  const cw = 42;
   const ch = 28;
   const padL = 34;
   const padT = 24;
@@ -563,14 +602,21 @@ function renderGateHeatmap(d) {
   for (let l = 0; l < L; l++) {
     svg += `<text x="${padL - 6}" y="${padT + l * ch + ch / 2 + 4}" text-anchor="end" fill="var(--muted)" font-size="10">L${l}</text>`;
     for (let h = 0; h < H; h++) {
-      const v = gateVal(d, l, h);
+      const m = gateCellMetric(d, l, h);
+      const st = d.head_stats?.[l]?.[h];
+      const topL = st?.top_links?.[0];
+      const linkTxt = topL
+        ? ` · top: ${fmtTok(d.tokens[topL.q]?.text)}→${fmtTok(d.tokens[topL.k]?.text)} (${Math.round(topL.w * 100)}%)`
+        : "";
+      const tip = `L${l}.H${h} [${st?.role || ""}] · long=${st?.long_pct ?? 0}% prev=${st?.prev_pct ?? 0}% sink=${st?.sink_pct ?? 0}% H=${st?.entropy_bits ?? 0}b${linkTxt}`;
       const sel = APP.selectedHead.layer === l && APP.selectedHead.head === h;
-      const fill = `rgba(45, 212, 191, ${(0.08 + v * 0.82).toFixed(2)})`;
+      const fill = `rgba(${m.rgb}, ${(0.08 + m.norm * 0.80).toFixed(2)})`;
       const stroke = sel ? "var(--warn)" : "var(--border)";
       const sw = sel ? 2.2 : 1;
       svg += `<g class="gcell" data-l="${l}" data-h="${h}" style="cursor:pointer">
+        <title>${esc(tip)}</title>
         <rect x="${padL + h * cw + 1}" y="${padT + l * ch + 1}" width="${cw - 2}" height="${ch - 2}" rx="4" fill="${fill}" stroke="${stroke}" stroke-width="${sw}"/>
-        <text x="${padL + h * cw + cw / 2}" y="${padT + l * ch + ch / 2 + 3.5}" text-anchor="middle" fill="var(--ink)" font-size="10">${v.toFixed(2)}</text>
+        <text x="${padL + h * cw + cw / 2}" y="${padT + l * ch + ch / 2 + 3.5}" text-anchor="middle" fill="var(--ink)" font-size="9.5">${esc(m.lbl)}</text>
       </g>`;
     }
   }
@@ -582,43 +628,416 @@ function renderGateHeatmap(d) {
       APP.selectedHead = { layer: parseInt(g.dataset.l, 10), head: parseInt(g.dataset.h, 10) };
       renderGateHeatmap(d);
       renderSelectedHeadAttn(d);
+      renderHeadAttentionViz(d);
     };
   });
 }
 
+function getProcessedRow(d, l, h, rowPos) {
+  const off = d.attn_matrix_offset || 0;
+  const mat = d.attn_matrix?.[l]?.[h];
+  let row;
+  if (mat && rowPos >= off && rowPos - off < mat.length) {
+    row = mat[rowPos - off].slice();
+  } else if (rowPos === d.query_pos && d.attn_weights?.[l]?.[h]) {
+    row = d.attn_weights[l][h].slice();
+  } else {
+    return [];
+  }
+  if (APP.hideBos && d.has_soh && off === 0 && row.length > 1) {
+    row[0] = 0;
+    const sum = row.reduce((a, b) => a + b, 0);
+    if (sum > 1e-8) row = row.map((w) => w / sum);
+  }
+  return row;
+}
+
 function renderSelectedHeadAttn(d) {
   const { layer, head } = APP.selectedHead;
-  const weights = d.attn_weights[layer][head] || [];
+  const st = d.head_stats?.[layer]?.[head];
   const sg = d.qwen_gates ? d.qwen_gates[layer][head].toFixed(2) : "—";
   const sp = d.post_gates ? d.post_gates[layer][head].toFixed(2) : "—";
-  $("attn-head-title").textContent = `Head L${layer}.H${head} Attention`;
-  $("attn-head-meta").textContent = `σ(g)=${sg} · σ(p)=${sp}`;
+  const nrm = d.head_out_norms ? d.head_out_norms[layer][head].toFixed(2) : "—";
 
+  $("attn-head-title").textContent = `Head L${layer}.H${head}`;
+  const roleEl = $("attn-head-role");
+  roleEl.textContent = st ? st.role : "—";
+  roleEl.className = `pill ${roleBadgeClass(st?.role)}`;
+  $("attn-head-meta").textContent = `σ(g)=${sg} · σ(p)=${sp} · ‖o‖=${nrm}`;
+
+  $("attn-head-stats").innerHTML = st
+    ? `
+      <span class="pill">Long ${st.long_pct}%</span>
+      <span class="pill">Local ${st.local_pct}%</span>
+      <span class="pill">Prev ${st.prev_pct}%</span>
+      <span class="pill">Self ${st.self_pct}%</span>
+      <span class="pill">Sink ${st.sink_pct}%</span>
+      <span class="pill">H=${st.entropy_bits}b · Δ=${st.mean_dist}</span>
+    `
+    : "";
+
+  const off = d.attn_matrix_offset || 0;
   const heat = $("attn-text-heat");
-  heat.innerHTML = weights
-    .map((w, i) => {
-      const tok = d.tokens[i];
-      const alpha = Math.min(0.88, w * 1.45);
-      const bg = `rgba(45, 212, 191, ${alpha.toFixed(3)})`;
-      const border = i === d.query_pos ? "outline:1px solid var(--warn);" : "";
-      return `<span class="htok" style="background:${bg};${border}" title="p${i} ${esc(tok.text)} · attn=${(w * 100).toFixed(1)}%">${esc(tok.text)}</span>`;
-    })
-    .join("");
+  let pairs = [];
 
-  const ranked = weights
-    .map((w, i) => ({ i, w, text: d.tokens[i]?.text ?? "" }))
-    .sort((a, b) => b.w - a.w)
-    .slice(0, 8);
+  if (APP.attnDir === "out") {
+    const weights = getProcessedRow(d, layer, head, d.query_pos);
+    const baseIdx = d.attn_matrix?.[layer]?.[head] ? off : 0;
+    heat.innerHTML = weights
+      .map((w, j) => {
+        const ti = baseIdx + j;
+        const tok = d.tokens[ti];
+        const alpha = Math.min(0.88, w * 1.45);
+        const bg = `rgba(45, 212, 191, ${alpha.toFixed(3)})`;
+        const border = ti === d.query_pos ? "outline:1px solid var(--warn);" : "";
+        return `<span class="htok" style="background:${bg};${border}" title="p${ti} ${esc(tok?.text)} · attn=${(w * 100).toFixed(1)}%">${esc(tok?.text)}</span>`;
+      })
+      .join("");
+    pairs = weights.map((w, j) => ({ i: baseIdx + j, w, text: d.tokens[baseIdx + j]?.text ?? "" }));
+  } else {
+    // Incoming attention: which later tokens r >= query_pos attend TO query_pos?
+    const mat = d.attn_matrix?.[layer]?.[head] || [];
+    const colRel = d.query_pos - off;
+    const incoming = new Array(d.seq_len).fill(0);
+    if (colRel >= 0) {
+      for (let r = colRel; r < mat.length; r++) {
+        const row = getProcessedRow(d, layer, head, off + r);
+        incoming[off + r] = row[colRel] ?? 0;
+      }
+    }
+    const maxIn = Math.max(0.05, ...incoming);
+    heat.innerHTML = d.tokens
+      .map((tok, ti) => {
+        const w = incoming[ti];
+        const alpha = ti < d.query_pos ? 0 : Math.min(0.88, (w / maxIn) * 0.85);
+        const bg = ti < d.query_pos ? "transparent" : `rgba(167, 139, 250, ${alpha.toFixed(3)})`;
+        const dim = ti < d.query_pos ? "opacity:0.42;" : "";
+        const border = ti === d.query_pos ? "outline:1.5px solid var(--warn);" : "";
+        return `<span class="htok" style="background:${bg};${dim}${border}" title="p${ti} ${esc(tok.text)} → p${d.query_pos}: ${(w * 100).toFixed(1)}%">${esc(tok.text)}</span>`;
+      })
+      .join("");
+    pairs = incoming
+      .map((w, ti) => ({ i: ti, w, text: d.tokens[ti]?.text ?? "" }))
+      .filter((x) => x.i >= d.query_pos);
+  }
+
+  const ranked = pairs.sort((a, b) => b.w - a.w).slice(0, 7);
+  const barCol = APP.attnDir === "out" ? "var(--accent)" : "var(--violet)";
   $("attn-top-bars").innerHTML = ranked
     .map(
       (r) => `
-      <div class="bar-row">
+      <div class="bar-row clickable" data-pos="${r.i}" title="Click to jump query position to p${r.i}">
         <span class="bar-lbl">p${r.i} ${esc(fmtTok(r.text))}</span>
-        <div class="bar-track"><div class="bar-fill" style="width:${Math.min(100, r.w * 100)}%"></div></div>
+        <div class="bar-track"><div class="bar-fill" style="width:${Math.min(100, r.w * 100)}%;background:${barCol}"></div></div>
         <span class="bar-val">${(r.w * 100).toFixed(1)}%</span>
       </div>`
     )
     .join("");
+  $("attn-top-bars").querySelectorAll(".bar-row.clickable").forEach((el) => {
+    el.onclick = () => runTrace(parseInt(el.dataset.pos, 10));
+  });
+
+  // Strongest non-BOS links across the whole prompt for this head
+  const links = st?.top_links || [];
+  const lBox = $("attn-top-links");
+  if (links.length) {
+    lBox.innerHTML =
+      `<span class="hint" style="align-self:center">Strongest links in prompt:</span>` +
+      links
+        .map(
+          (lk) =>
+            `<button class="link-chip" data-q="${lk.q}" title="Jump query pos to p${lk.q}">p${lk.q} ${esc(fmtTok(d.tokens[lk.q]?.text))} → p${lk.k} <b>${esc(fmtTok(d.tokens[lk.k]?.text))}</b> (${Math.round(lk.w * 100)}%)</button>`
+        )
+        .join("");
+    lBox.querySelectorAll(".link-chip").forEach((b) => {
+      b.onclick = () => runTrace(parseInt(b.dataset.q, 10));
+    });
+  } else {
+    lBox.innerHTML = "";
+  }
+}
+
+function renderHeadAttentionViz(d) {
+  $("attn-gallery-filters").classList.toggle("hidden", APP.attnViz !== "gallery");
+  $("lbl-multi-head").classList.toggle("hidden", APP.attnViz !== "arcs");
+  $("attn-arcs-legend").classList.toggle("hidden", APP.attnViz !== "arcs" || !APP.multiHeadArcs);
+
+  if (APP.attnViz === "matrix") return renderAttnMatrixSVG(d);
+  if (APP.attnViz === "arcs") return renderAttnArcsSVG(d);
+  return renderAllHeadsGallery(d);
+}
+
+function renderAttnMatrixSVG(d) {
+  const { layer, head } = APP.selectedHead;
+  const off = d.attn_matrix_offset || 0;
+  const mat = d.attn_matrix?.[layer]?.[head];
+  const stage = $("attn-viz-stage");
+  if (!mat || !mat.length) {
+    stage.innerHTML = `<div class="empty-hint">No attention matrix captured.</div>`;
+    return;
+  }
+
+  const T = mat.length;
+  const cell = T <= 28 ? 22 : T <= 48 ? 16 : T <= 80 ? 12 : 9;
+  const fontSz = cell >= 16 ? 9.5 : 8;
+  const padL = 96;
+  const padT = 78;
+  const W = padL + T * cell + 20;
+  const H = padT + T * cell + 16;
+
+  let svg = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;max-width:${Math.max(W, 640)}px;font-family:var(--mono)">`;
+  // Column labels (Keys)
+  for (let c = 0; c < T; c++) {
+    const tok = d.tokens[off + c];
+    const cx = padL + c * cell + cell / 2;
+    const lbl = fmtTok(tok?.text || "").slice(0, 10);
+    svg += `<text x="${cx}" y="${padT - 6}" text-anchor="start" transform="rotate(-52 ${cx} ${padT - 6})" fill="var(--muted)" font-size="${fontSz}">${esc(lbl)}</text>`;
+  }
+
+  // Rows (Queries) & lower-triangular cells
+  for (let r = 0; r < T; r++) {
+    const qPos = off + r;
+    const ry = padT + r * cell;
+    const isQ = qPos === d.query_pos;
+    const tok = d.tokens[qPos];
+    const lbl = `${qPos} ${fmtTok(tok?.text || "").slice(0, 10)}`;
+    svg += `<text x="${padL - 6}" y="${ry + cell / 2 + 3}" text-anchor="end" fill="${isQ ? "var(--warn)" : "var(--muted)"}" font-weight="${isQ ? 700 : 400}" font-size="${fontSz}" style="cursor:pointer" class="mat-row-lbl" data-q="${qPos}">${esc(lbl)}</text>`;
+
+    const row = getProcessedRow(d, layer, head, qPos);
+    for (let c = 0; c <= r; c++) {
+      const w = row[c] ?? 0;
+      const alpha = Math.min(0.95, 0.05 + Math.pow(w, 0.65) * 0.90);
+      const col = `rgba(45, 212, 191, ${alpha.toFixed(3)})`;
+      svg += `<rect class="mcell" data-q="${qPos}" data-k="${off + c}" data-w="${w.toFixed(4)}" x="${padL + c * cell + 0.5}" y="${ry + 0.5}" width="${Math.max(1, cell - 1)}" height="${Math.max(1, cell - 1)}" rx="${cell >= 14 ? 2 : 0}" fill="${col}" style="cursor:pointer"/>`;
+    }
+    if (isQ) {
+      svg += `<rect x="${padL}" y="${ry}" width="${(r + 1) * cell}" height="${cell}" fill="none" stroke="var(--warn)" stroke-width="1.5" pointer-events="none"/>`;
+    }
+  }
+  svg += `</svg>`;
+  stage.innerHTML = svg;
+
+  const readout = $("attn-hover-readout");
+  readout.textContent = `L${layer}.H${head} (${T}×${T}) · click any cell or row to set query pos`;
+  stage.querySelectorAll(".mcell").forEach((rc) => {
+    rc.onmouseenter = () => {
+      const q = parseInt(rc.dataset.q, 10);
+      const k = parseInt(rc.dataset.k, 10);
+      const w = parseFloat(rc.dataset.w) * 100;
+      readout.textContent = `L${layer}.H${head} · p${q}(${JSON.stringify(d.tokens[q]?.text)}) → p${k}(${JSON.stringify(d.tokens[k]?.text)}) : ${w.toFixed(1)}%`;
+    };
+    rc.onclick = () => runTrace(parseInt(rc.dataset.q, 10));
+  });
+  stage.querySelectorAll(".mat-row-lbl").forEach((lb) => {
+    lb.onclick = () => runTrace(parseInt(lb.dataset.q, 10));
+  });
+}
+
+function renderAttnArcsSVG(d) {
+  const { layer, head } = APP.selectedHead;
+  const off = d.attn_matrix_offset || 0;
+  const mat0 = d.attn_matrix?.[layer]?.[head];
+  const stage = $("attn-viz-stage");
+  if (!mat0 || !mat0.length) {
+    stage.innerHTML = `<div class="empty-hint">No attention data available.</div>`;
+    return;
+  }
+
+  // Cap visible rows to 48 (tail window) for crystal-clear legible arcs
+  const T = mat0.length;
+  const startR = Math.max(0, T - 48);
+  const visN = T - startR;
+  const rowH = 22;
+  const padY = 26;
+  const leftX = 165;
+  const rightX = 635;
+  const W = 820;
+  const H = padY * 2 + visN * rowH;
+
+  const headsToDraw = APP.multiHeadArcs ? Array.from({ length: d.num_heads }, (_, i) => i) : [head];
+  if (APP.multiHeadArcs) {
+    $("attn-arcs-legend").innerHTML = headsToDraw
+      .map(
+        (hi) =>
+          `<button class="chip" data-h="${hi}" style="border-color:${HEAD_COLORS[hi % HEAD_COLORS.length]};color:${HEAD_COLORS[hi % HEAD_COLORS.length]}">L${layer}.H${hi}</button>`
+      )
+      .join("");
+    $("attn-arcs-legend").querySelectorAll(".chip").forEach((b) => {
+      b.onclick = () => {
+        APP.selectedHead = { layer, head: parseInt(b.dataset.h, 10) };
+        APP.multiHeadArcs = false;
+        $("chk-multi-head").checked = false;
+        renderGateHeatmap(d);
+        renderSelectedHeadAttn(d);
+        renderHeadAttentionViz(d);
+      };
+    });
+  }
+
+  let linesSvg = "";
+  const thresh = APP.multiHeadArcs ? 0.14 : 0.05;
+  for (const hi of headsToDraw) {
+    const col = APP.multiHeadArcs ? HEAD_COLORS[hi % HEAD_COLORS.length] : "var(--accent)";
+    for (let r = startR; r < T; r++) {
+      const qPos = off + r;
+      const row = getProcessedRow(d, layer, hi, qPos);
+      const y1 = padY + (r - startR) * rowH;
+      for (let c = startR; c <= r; c++) {
+        const w = row[c] ?? 0;
+        if (w < thresh) continue;
+        const y2 = padY + (c - startR) * rowH;
+        const kPos = off + c;
+        const baseOp = Math.min(0.92, w * (APP.multiHeadArcs ? 0.95 : 1.15));
+        const sw = (0.7 + w * 3.4).toFixed(2);
+        const mx = (leftX + rightX) / 2;
+        linesSvg += `<path class="arc-line" data-q="${qPos}" data-k="${kPos}" data-w="${w.toFixed(3)}" data-h="${hi}" data-baseop="${baseOp.toFixed(3)}" d="M ${leftX + 8} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${rightX - 8} ${y2}" fill="none" stroke="${col}" stroke-width="${sw}" opacity="${baseOp.toFixed(3)}"/>`;
+      }
+    }
+  }
+
+  let labelsSvg = "";
+  labelsSvg += `<text x="${leftX}" y="14" text-anchor="end" fill="var(--muted)" font-size="10.5" font-weight="700">QUERY (attending from)</text>`;
+  labelsSvg += `<text x="${rightX}" y="14" text-anchor="start" fill="var(--muted)" font-size="10.5" font-weight="700">KEY (attending to)</text>`;
+  for (let r = startR; r < T; r++) {
+    const pos = off + r;
+    const y = padY + (r - startR) * rowH + 4;
+    const isQ = pos === d.query_pos;
+    const txt = `p${pos} ${fmtTok(d.tokens[pos]?.text || "").slice(0, 14)}`;
+    labelsSvg += `<text class="arc-tok arc-q" data-pos="${pos}" x="${leftX}" y="${y}" text-anchor="end" fill="${isQ ? "var(--warn)" : "var(--ink)"}" font-weight="${isQ ? 700 : 400}">${esc(txt)}</text>`;
+    labelsSvg += `<text class="arc-tok arc-k" data-pos="${pos}" x="${rightX}" y="${y}" text-anchor="start" fill="var(--ink)">${esc(txt)}</text>`;
+  }
+
+  stage.innerHTML = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;max-width:${W}px">${linesSvg}${labelsSvg}</svg>`;
+
+  const readout = $("attn-hover-readout");
+  readout.textContent = APP.multiHeadArcs
+    ? `All ${d.num_heads} heads in L${layer} · hover any token on left or right to isolate`
+    : `L${layer}.H${head} · hover any Query (left) or Key (right) token to isolate arcs`;
+
+  const applyHover = (side, pos) => {
+    const lines = stage.querySelectorAll(".arc-line");
+    if (pos == null) {
+      lines.forEach((p) => { p.style.opacity = p.dataset.baseop; });
+      return;
+    }
+    const matched = [];
+    lines.forEach((p) => {
+      const hit = side === "q" ? parseInt(p.dataset.q, 10) === pos : parseInt(p.dataset.k, 10) === pos;
+      p.style.opacity = hit ? Math.max(0.25, parseFloat(p.dataset.baseop)) : 0.03;
+      if (hit) matched.push({ q: parseInt(p.dataset.q, 10), k: parseInt(p.dataset.k, 10), w: parseFloat(p.dataset.w), h: parseInt(p.dataset.h, 10) });
+    });
+    matched.sort((a, b) => b.w - a.w);
+    const topStr = matched.slice(0, 4).map((m) => {
+      const other = side === "q" ? `→p${m.k}(${fmtTok(d.tokens[m.k]?.text)})` : `←p${m.q}(${fmtTok(d.tokens[m.q]?.text)})`;
+      return `${APP.multiHeadArcs ? "H" + m.h + ":" : ""}${other} ${Math.round(m.w * 100)}%`;
+    }).join("  ");
+    readout.textContent = `p${pos}(${fmtTok(d.tokens[pos]?.text)}) ${topStr || "(no edges above threshold)"}`;
+  };
+
+  stage.querySelectorAll(".arc-q").forEach((el) => {
+    el.onmouseenter = () => applyHover("q", parseInt(el.dataset.pos, 10));
+    el.onmouseleave = () => applyHover(null, null);
+    el.onclick = () => runTrace(parseInt(el.dataset.pos, 10));
+  });
+  stage.querySelectorAll(".arc-k").forEach((el) => {
+    el.onmouseenter = () => applyHover("k", parseInt(el.dataset.pos, 10));
+    el.onmouseleave = () => applyHover(null, null);
+  });
+}
+
+function renderAllHeadsGallery(d) {
+  const L = d.num_layers;
+  const H = d.num_heads;
+  const roles = ["All", "Long-range", "Prev-tok", "Local", "Self", "BOS sink", "Focused", "Mixed"];
+  const counts = { All: L * H };
+  for (let l = 0; l < L; l++) {
+    for (let h = 0; h < H; h++) {
+      const r = d.head_stats?.[l]?.[h]?.role || "Mixed";
+      counts[r] = (counts[r] || 0) + 1;
+    }
+  }
+
+  const fBox = $("attn-gallery-filters");
+  const roleChips = roles
+    .filter((r) => r === "All" || counts[r])
+    .map((r) => `<button class="chip${APP.galleryRoleFilter === r ? " active" : ""}" data-grole="${esc(r)}">${esc(r)} (${counts[r] || 0})</button>`)
+    .join("");
+  const layerChips = ["All", ...Array.from({ length: L }, (_, i) => `L${i}`)]
+    .map((lv) => `<button class="chip${APP.galleryLayerFilter === lv ? " active" : ""}" data-glayer="${esc(lv)}">${esc(lv)}</button>`)
+    .join("");
+  fBox.innerHTML = `<span class="hint" style="align-self:center">Role:</span>${roleChips}<span class="hint" style="align-self:center;margin-left:8px">Layer:</span>${layerChips}`;
+  fBox.querySelectorAll("[data-grole]").forEach((b) => {
+    b.onclick = () => { APP.galleryRoleFilter = b.dataset.grole; renderAllHeadsGallery(d); };
+  });
+  fBox.querySelectorAll("[data-glayer]").forEach((b) => {
+    b.onclick = () => { APP.galleryLayerFilter = b.dataset.glayer; renderAllHeadsGallery(d); };
+  });
+
+  const stage = $("attn-viz-stage");
+  const cards = [];
+  for (let l = 0; l < L; l++) {
+    if (APP.galleryLayerFilter !== "All" && APP.galleryLayerFilter !== `L${l}`) continue;
+    for (let h = 0; h < H; h++) {
+      const st = d.head_stats?.[l]?.[h];
+      if (APP.galleryRoleFilter !== "All" && st?.role !== APP.galleryRoleFilter) continue;
+      cards.push({ l, h, st });
+    }
+  }
+
+  $("attn-hover-readout").textContent = `Showing ${cards.length} / ${L * H} heads · click any card to inspect full Q×K matrix`;
+  stage.innerHTML = `<div class="gallery-grid">${cards
+    .map(({ l, h, st }) => {
+      const sel = APP.selectedHead.layer === l && APP.selectedHead.head === h ? " selected" : "";
+      const lk = st?.top_links?.[0];
+      const foot = lk ? `${fmtTok(d.tokens[lk.q]?.text)}→${fmtTok(d.tokens[lk.k]?.text)} ${Math.round(lk.w * 100)}%` : `sink ${st?.sink_pct ?? 0}%`;
+      return `
+        <div class="gallery-card${sel}" data-l="${l}" data-h="${h}">
+          <div class="gallery-card-head">
+            <strong>L${l}.H${h}</strong>
+            <span class="pill ${roleBadgeClass(st?.role)}" style="font-size:9.5px;padding:1px 5px">${esc(st?.role || "")}</span>
+          </div>
+          <canvas class="gallery-canvas" id="gcan-${l}-${h}"></canvas>
+          <div class="gallery-foot" title="${esc(foot)}">${esc(foot)}</div>
+        </div>`;
+    })
+    .join("")}</div>`;
+
+  // Paint crisp pixelated causal attention thumbnails on canvas (< 3 ms for all 96 heads!)
+  const off = d.attn_matrix_offset || 0;
+  for (const { l, h } of cards) {
+    const cv = $(`gcan-${l}-${h}`);
+    const mat = d.attn_matrix?.[l]?.[h];
+    if (!cv || !mat || !mat.length) continue;
+    const T = mat.length;
+    cv.width = T;
+    cv.height = T;
+    const ctx = cv.getContext("2d");
+    const img = ctx.createImageData(T, T);
+    for (let r = 0; r < T; r++) {
+      const row = getProcessedRow(d, l, h, off + r);
+      for (let c = 0; c <= r; c++) {
+        const w = row[c] ?? 0;
+        const a = Math.min(255, Math.round((0.06 + Math.pow(w, 0.55) * 0.94) * 255));
+        const idx = (r * T + c) * 4;
+        img.data[idx] = 45;
+        img.data[idx + 1] = 212;
+        img.data[idx + 2] = 191;
+        img.data[idx + 3] = a;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+  }
+
+  stage.querySelectorAll(".gallery-card").forEach((el) => {
+    el.onclick = () => {
+      APP.selectedHead = { layer: parseInt(el.dataset.l, 10), head: parseInt(el.dataset.h, 10) };
+      APP.attnViz = "matrix";
+      document.querySelectorAll("#attn-viz-group .seg").forEach((x) => x.classList.toggle("active", x.dataset.aviz === "matrix"));
+      renderGateHeatmap(d);
+      renderSelectedHeadAttn(d);
+      renderHeadAttentionViz(d);
+    };
+  });
 }
 
 // =========================================================================
@@ -674,7 +1093,7 @@ function renderDla(r) {
   const H = 260;
   const padL = 50;
   const padR = 20;
-  const padT = 22;
+  const padT = 28;
   const padB = 56;
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
@@ -690,13 +1109,13 @@ function renderDla(r) {
 
   rows.forEach((s, i) => {
     const cx = padL + i * step + step / 2;
-    const hVal = (Math.abs(s.dla) / maxAbs) * (plotH / 2 - 6);
+    const hVal = (Math.abs(s.dla) / maxAbs) * (plotH / 2 - 14);
     const y = s.dla >= 0 ? midY - hVal : midY;
     const fill = s.dla >= 0 ? "var(--good)" : "var(--bad)";
     svg += `<rect x="${cx - bw / 2}" y="${y}" width="${bw}" height="${Math.max(1.5, hVal)}" rx="3" fill="${fill}" opacity="0.88">
       <title>${esc(s.sublayer)}: ${s.dla >= 0 ? "+" : ""}${s.dla.toFixed(3)} (α=${s.alpha})</title>
     </rect>`;
-    const valY = s.dla >= 0 ? Math.max(padT + 10, y - 4) : Math.min(H - padB - 2, y + hVal + 11);
+    const valY = s.dla >= 0 ? y - 5 : y + hVal + 12;
     if (Math.abs(s.dla) > maxAbs * 0.08) {
       svg += `<text x="${cx}" y="${valY}" text-anchor="middle" fill="${fill}" font-size="9.5">${s.dla >= 0 ? "+" : ""}${s.dla.toFixed(2)}</text>`;
     }
@@ -1311,7 +1730,7 @@ async function init() {
     };
   });
 
-  // Gate view selector
+  // Gate / head metric view selector
   document.querySelectorAll("#gate-view-group .seg").forEach((b) => {
     b.onclick = () => {
       document.querySelectorAll("#gate-view-group .seg").forEach((x) => x.classList.remove("active"));
@@ -1319,6 +1738,35 @@ async function init() {
       APP.gateView = b.dataset.gview;
       if (APP.traceData) renderGateHeatmap(APP.traceData);
     };
+  });
+
+  // Attention outgoing / incoming direction + Hide BOS sink + Full Explorer viz mode
+  document.querySelectorAll("#attn-dir-group .seg").forEach((b) => {
+    b.onclick = () => {
+      document.querySelectorAll("#attn-dir-group .seg").forEach((x) => x.classList.remove("active"));
+      b.classList.add("active");
+      APP.attnDir = b.dataset.adir;
+      if (APP.traceData) renderSelectedHeadAttn(APP.traceData);
+    };
+  });
+  $("chk-hide-bos").addEventListener("change", () => {
+    APP.hideBos = $("chk-hide-bos").checked;
+    if (APP.traceData) {
+      renderSelectedHeadAttn(APP.traceData);
+      renderHeadAttentionViz(APP.traceData);
+    }
+  });
+  document.querySelectorAll("#attn-viz-group .seg").forEach((b) => {
+    b.onclick = () => {
+      document.querySelectorAll("#attn-viz-group .seg").forEach((x) => x.classList.remove("active"));
+      b.classList.add("active");
+      APP.attnViz = b.dataset.aviz;
+      if (APP.traceData) renderHeadAttentionViz(APP.traceData);
+    };
+  });
+  $("chk-multi-head").addEventListener("change", () => {
+    APP.multiHeadArcs = $("chk-multi-head").checked;
+    if (APP.traceData) renderHeadAttentionViz(APP.traceData);
   });
 
   // Buttons
