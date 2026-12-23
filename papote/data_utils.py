@@ -279,6 +279,8 @@ class TokenShardSampler(IterableDataset):
         world_size=1,
         shuffle: bool | str = False,
         seed: int = 2026,
+        start_chunk: int = 0,
+        end_chunk: int | None = None,
     ):
         if world_size < 1 or not 0 <= rank < world_size:
             raise ValueError("Expected world_size >= 1 and 0 <= rank < world_size")
@@ -335,33 +337,68 @@ class TokenShardSampler(IterableDataset):
         else:
             raise ValueError(f"Unsupported token shard extension for {self.path!r}")
 
+        self.start_chunk = max(0, min(int(start_chunk), self.n_chunks))
+        self.end_chunk = (
+            self.n_chunks
+            if end_chunk is None
+            else max(self.start_chunk, min(int(end_chunk), self.n_chunks))
+        )
+        self.cursor = self.start_chunk
+        self._pos_in_epoch = 0
+
+        pool_n = self.end_chunk - self.start_chunk
         print(
-            f"loaded token shard {self.path}: {self.n_chunks} chunks x {self.num_tokens} tokens "
-            f"({self.n_chunks * (self.num_tokens - 1) / 1e6:.2f}M train tokens)"
+            f"loaded token shard {self.path}: {pool_n:,} chunks "
+            f"[{self.start_chunk:,}..{self.end_chunk:,}) x {self.num_tokens} tokens "
+            f"({pool_n * (self.num_tokens - 1) / 1e6:.2f}M train tokens)"
         )
 
+    def state_dict(self) -> dict:
+        return {
+            "cursor": int(self.cursor),
+            "epoch": int(self._epoch),
+            "pos_in_epoch": int(self._pos_in_epoch),
+        }
+
+    def load_state_dict(self, state: dict):
+        if not isinstance(state, dict):
+            return
+        cur = int(state.get("cursor", self.start_chunk))
+        self.cursor = max(self.start_chunk, min(cur, self.end_chunk))
+        self._epoch = max(0, int(state.get("epoch", 0)))
+        self._pos_in_epoch = max(0, int(state.get("pos_in_epoch", 0)))
+
     def __len__(self):
-        return (self.n_chunks - self.rank + self.world_size - 1) // self.world_size
+        pool_n = max(0, self.end_chunk - self.start_chunk)
+        return (pool_n - self.rank + self.world_size - 1) // self.world_size
 
     def __iter__(self):
         epoch = self._epoch
-        self._epoch += 1
         worker = torch.utils.data.get_worker_info()
+        pool_n = self.end_chunk - self.start_chunk
+        if pool_n <= 0:
+            return
 
         do_shuffle = self.shuffle is True or (self.shuffle == "after_first" and epoch > 0)
         if do_shuffle:
             rng = np.random.default_rng(self.seed + epoch)
-            order = rng.permutation(self.n_chunks)
+            order = self.start_chunk + rng.permutation(pool_n)
             order = order[self.rank :: self.world_size]
             if worker is not None:
                 order = order[worker.id :: worker.num_workers]
+            if self._pos_in_epoch > 0 and self._pos_in_epoch < len(order):
+                order = order[self._pos_in_epoch :]
+            start_pos = self._pos_in_epoch
         else:
-            start = self.rank
+            if self.cursor >= self.end_chunk:
+                self.cursor = self.start_chunk
+            base_start = self.cursor + self.rank
             step = self.world_size
             if worker is not None:
-                start = self.rank + worker.id * self.world_size
+                base_start = self.cursor + self.rank + worker.id * self.world_size
                 step = self.world_size * worker.num_workers
-            order = range(start, self.n_chunks, step)
+            order = range(base_start, self.end_chunk, step)
+            start_pos = self._pos_in_epoch
 
         if self._kind == "u16":
             mm = np.memmap(
@@ -370,13 +407,23 @@ class TokenShardSampler(IterableDataset):
                 mode="r",
                 shape=(self.n_chunks, self.num_tokens),
             )
-            for idx in order:
+            for k, idx in enumerate(order):
                 chunk = torch.from_numpy(np.array(mm[idx], dtype=np.int64))
+                if not do_shuffle:
+                    self.cursor = min(self.end_chunk, int(idx) - self.rank + self.world_size)
+                self._pos_in_epoch = start_pos + k + 1
                 yield self.to_input_and_target(chunk)
         else:
             chunks = self._pt_chunks
-            for idx in order:
+            for k, idx in enumerate(order):
+                if not do_shuffle:
+                    self.cursor = min(self.end_chunk, int(idx) - self.rank + self.world_size)
+                self._pos_in_epoch = start_pos + k + 1
                 yield self.to_input_and_target(chunks[int(idx)])
+
+        self._epoch = epoch + 1
+        self._pos_in_epoch = 0
+        self.cursor = self.start_chunk
 
 
 class SynchronizedDataLoader(torch.utils.data.DataLoader):

@@ -792,7 +792,10 @@ class Transformer(nn.Module):
         return sum(p.numel() for p in self.parameters())
 
     def num_parameters_without_embeddings(self):
-        return sum(p.numel() for p in self.parameters()) - self.token_embedding.unembed.weight.numel()
+        emb_p = self.token_embedding.token_embedding.weight.numel() + self.token_embedding.unembed.weight.numel()
+        if self.token_embedding.unembed.bias is not None:
+            emb_p += self.token_embedding.unembed.bias.numel()
+        return sum(p.numel() for p in self.parameters()) - emb_p
 
 
 def _extract_state_dict(checkpoint: dict) -> dict[str, torch.Tensor]:

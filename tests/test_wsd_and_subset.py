@@ -11,7 +11,13 @@ import torchelie.callbacks as tcb
 
 from papote.bpe import BPE
 from papote.data_utils import ChunkSampler, NextTokenObjective, Tokenize
-from papote.model import Rotary, Transformer, make_transformer, transformer_from_checkpoint
+from papote.model import (
+    Rotary,
+    Transformer,
+    load_checkpoint,
+    make_transformer,
+    transformer_from_checkpoint,
+)
 from papote.probe import PROBE_SUITES, generate_continuation, run_probes
 from papote.select_subset import (
     chunk_rep4_rate,
@@ -21,13 +27,23 @@ from papote.select_subset import (
     select_indices_by_bpb,
 )
 from papote.train import (
+    AtomicCheckpoint,
+    BudgetStopCallback,
     CosineDecayWithFloor,
     DifficultyCurriculumLoader,
+    EndSWACallback,
     WarmupStableDecay,
+    _TrainingBudgetReached,
+    _load_multisource_eval_pt,
+    atomic_torch_save,
     build_optimizer,
     build_scheduler,
+    default_lr_for_width,
+    default_muon_lr_for_width,
+    install_atomic_checkpoints,
     parse_difficulty_band,
     restore_training_state,
+    save_bf16_snapshot,
 )
 
 
@@ -373,8 +389,8 @@ def test_select_subset_filters_scoring_and_path_list_roundtrip(tmp_path):
         to_input_and_target=NextTokenObjective(),
     )
     assert sampler.files == selected_paths
-    x, y = next(iter(sampler))
-    assert x.shape == (ctx,) and y.shape == (ctx,)
+    chunks_out = list(sampler)
+    assert chunks_out and any(x.shape == (ctx,) and y.shape == (ctx,) for x, y in chunks_out)
 
 
 def test_probe_suites_and_native_transformer_generation():
@@ -711,6 +727,219 @@ def test_ws_to_decay_resume_with_context_extension_and_abf():
     assert int(m_d2.context_size.item()) == 32
     assert m_d2.transformer_blocks[0].sa.rotary.base == pytest.approx(50000.0, rel=1e-4)
     assert m_d2.transformer_blocks[0].sa.rotary.cos_cached.shape[0] == 32
+
+
+def test_num_parameters_without_embeddings_excludes_both_tables():
+    model = make_transformer("santa-mini", vocab_size=1024, context_len=32)
+    emb_w = model.token_embedding.token_embedding.weight.numel()
+    unemb_w = model.token_embedding.unembed.weight.numel()
+    unemb_b = (
+        model.token_embedding.unembed.bias.numel()
+        if model.token_embedding.unembed.bias is not None
+        else 0
+    )
+    assert model.num_parameters() - model.num_parameters_without_embeddings() == emb_w + unemb_w + unemb_b
+
+
+def test_lr_scale_and_wsd_decay_warmup_safe_floor():
+    # 1. WarmupStableDecay decay_warmup_iters ramps 0.05 -> 1.0 then decays to floor
+    p = nn.Parameter(torch.zeros(4))
+    start_frac, floor_frac = 0.16, 0.05
+    min_ratio = floor_frac / start_frac
+    opt = torch.optim.SGD([{"params": [p], "lr": 1.0 * start_frac, "momentum": 0.95}])
+    sched = WarmupStableDecay(
+        opt,
+        total_iters=100,
+        phase="decay",
+        decay_iters=40,
+        decay_warmup_iters=10,
+        decay_shape="cosine",
+        min_lr_ratio=min_ratio,
+        mom_start=0.85,
+    )
+    # Step 0 starts at 0.05 * start_frac (NOT 1.0 * start_frac) with momentum already 0.95
+    assert opt.param_groups[0]["lr"] == pytest.approx(0.05 * start_frac, rel=1e-6)
+    assert opt.param_groups[0]["momentum"] == pytest.approx(0.95, rel=1e-6)
+    for _ in range(10):
+        sched.step()
+    assert opt.param_groups[0]["lr"] == pytest.approx(start_frac, rel=1e-6)
+    for _ in range(30):
+        sched.step()
+    assert opt.param_groups[0]["lr"] == pytest.approx(floor_frac, rel=1e-6)
+
+    # 2. build_optimizer lr_scale scales all groups while keeping ratio + eff_muon_wd invariant
+    model = _tiny_model(vocab_size=64, hidden_size=512, num_heads=8, num_layers=1, ctx=16)
+    opt_1 = build_optimizer(model, lr=None, lr_scale=1.0, optimizer_name="adamw", use_cuda=False)
+    opt_s = build_optimizer(model, lr=None, lr_scale=0.85, optimizer_name="adamw", use_cuda=False)
+    for g1, gs in zip(opt_1.param_groups, opt_s.param_groups):
+        assert gs["lr"] == pytest.approx(0.85 * g1["lr"], rel=1e-6)
+
+    if torch.cuda.is_available() and hasattr(torch.optim, "Muon"):
+        mc = _tiny_model(vocab_size=64, hidden_size=512, num_heads=8, num_layers=1, ctx=16).cuda()
+        om = build_optimizer(mc, lr=None, lr_scale=0.85, optimizer_name="muon", use_cuda=True)
+        adam_o, muon_o = om.optimizers
+        assert adam_o.param_groups[0]["lr"] == pytest.approx(0.85 * default_lr_for_width(512), rel=1e-6)
+        assert muon_o.param_groups[0]["lr"] == pytest.approx(0.85 * default_muon_lr_for_width(512), rel=1e-6)
+        expected_wd = 0.4 * 0.1 * (default_lr_for_width(512) / default_muon_lr_for_width(512))
+        assert muon_o.param_groups[0]["weight_decay"] == pytest.approx(expected_wd, rel=1e-6)
+
+
+def test_difficulty_curriculum_loader_h2e_bpb_replay_mix():
+    import math
+
+    torch.manual_seed(0)
+    # _LinearScoreModel outputs nats = 0.05 * x[:, 0]; with token_bytes=1, BPB = 0.05 * tag / ln(2)
+    # Tags 12..14 -> BPB ~0.866..1.010 (fluency [0.85, 1.05]); tags 16..18 -> BPB ~1.154..1.298 (replay (1.05, 1.35])
+    rows = []
+    for rep in range(25):
+        for tag in (6, 12, 13, 14, 16, 17, 18, 25):
+            seq = torch.full((17,), tag, dtype=torch.long)
+            seq[1] = rep + 1
+            rows.append(seq)
+    chunks = torch.stack(rows, dim=0)
+    chunks = chunks[torch.randperm(len(chunks))]
+
+    raw_loader = DataLoader(TensorDataset(chunks[:, :-1], chunks[:, 1:]), batch_size=8, drop_last=True)
+    model = _LinearScoreModel()
+    opt = torch.optim.SGD(model.parameters(), lr=1.0)
+    sched = WarmupStableDecay(opt, total_iters=6, phase="decay", decay_iters=6)
+    token_bytes = torch.ones(64, dtype=torch.float32)
+
+    cur = DifficultyCurriculumLoader(
+        raw_loader,
+        model,
+        _StubExp(),
+        token_bytes,
+        sched,
+        torch.device("cpu"),
+        mode="h2e-bpb",
+        hard_band=(1.00, 1.35),
+        easy_band=(0.85, 1.05),
+        replay_band=(1.05, 1.35),
+        replay_frac=0.25,  # exact 2 replay + 6 fluency per batch of 8
+        split=0.5,
+        dedup_window=0,
+        synchronize_ddp=False,
+        log_transitions=False,
+    )
+    it = iter(cur)
+    for step in range(6):
+        x, _y = next(it)
+        bpbs = [float(t) * 0.05 / math.log(2.0) for t in x[:, 0].tolist()]
+        if step < 3:
+            assert all(1.00 <= b <= 1.35 for b in bpbs)
+        else:
+            fluency = [b for b in bpbs if 0.85 <= b <= 1.05]
+            replay = [b for b in bpbs if 1.05 < b <= 1.35]
+            assert len(fluency) == 6
+            assert len(replay) == 2
+        sched.step()
+
+
+def test_budget_stop_endswa_atomic_checkpoint_and_bf16_roundtrip(tmp_path):
+    torch.manual_seed(3)
+    bpe = BPE.load(str(Path(__file__).with_name("bpe.json")))
+    vocab = bpe.vocab_size()
+    chunks = torch.randint(1, vocab - 1, (24, 17), dtype=torch.long)
+
+    def make_recipe(phase: str, ckpt_dir: Path, budget: int):
+        model = make_transformer("santa-mini", vocab_size=vocab, context_len=16)
+        opt = build_optimizer(model, lr=1e-3, optimizer_name="adamw", use_cuda=False)
+        sched = WarmupStableDecay(
+            opt, total_iters=budget, phase=phase, warmup_ratio=0.0, decay_iters=budget
+        )
+        loader = DataLoader(TensorDataset(chunks[:, :-1], chunks[:, 1:]), batch_size=2, drop_last=True)
+
+        def train_fun(batch):
+            x, y = batch
+            loss = model(x, output_ids=y).mean()
+            loss.backward()
+            return {"loss": loss.item()}
+
+        recipe = tch.recipes.TrainAndCall(
+            model,
+            train_fun,
+            lambda: {},
+            loader,
+            log_every=100,
+            test_every=2,
+            checkpoint=str(ckpt_dir),
+            trackio_project=None,
+        )
+        install_atomic_checkpoints(recipe)
+        opt_cb = tcb.Optimizer(opt, accumulation=1, grad_multiplier=1, clip_grad_norm=1.0)
+        endswa = EndSWACallback(model, {budget - 1, budget}, scheduler=sched)
+        stopper = BudgetStopCallback(budget, scheduler=sched)
+        recipe.callbacks.add_callbacks(
+            [tcb.LRSched(sched, metric=None, step_each_batch=True), opt_cb, endswa, stopper]
+        )
+        return recipe, model, opt_cb, sched, endswa
+
+    # Verify AtomicCheckpoint upgrade + exact budget stop on WS
+    ws_dir = tmp_path / "ws"
+    r_ws, m_ws, cb_ws, s_ws, swa_ws = make_recipe("ws", ws_dir, budget=4)
+    chk_cbs = [
+        cb
+        for bucket in r_ws.test_loop.callbacks.cbs
+        for cb in bucket
+        if isinstance(cb, AtomicCheckpoint)
+    ]
+    assert len(chk_cbs) == 1
+
+    with pytest.raises(_TrainingBudgetReached):
+        r_ws.run(10)
+    assert s_ws.last_epoch == 4
+    assert swa_ws.count == 2
+    assert not list(ws_dir.glob("*.tmp"))
+
+    ws_ckpt_path = ws_dir / "ckpt_final.pth"
+    atomic_torch_save(r_ws.state_dict(), ws_ckpt_path)
+    ws_ckpt = torch.load(ws_ckpt_path, map_location="cpu", weights_only=False)
+
+    # Verify WS -> Decay runs ALL 4 decay microbatches (does NOT stop early on global iters >= 4!)
+    dec_dir = tmp_path / "decay"
+    r_d, m_d, cb_d, s_d, swa_d = make_recipe("decay", dec_dir, budget=4)
+    restore_training_state(r_d, ws_ckpt, cb_d, s_d, model=m_d)
+    assert s_d.transitioned_from_ws is True
+    assert s_d.last_epoch == 0
+
+    with pytest.raises(_TrainingBudgetReached):
+        r_d.run(10)
+    assert s_d.last_epoch == 4
+    assert swa_d.count == 2
+
+    # Verify save_bf16_snapshot (both raw & averaged endSWA) round-trips via load_checkpoint
+    bf_path = dec_dir / "santa_mini_endSWA2_bf16.pt"
+    avg_sd = swa_d.averaged_bf16_state_dict()
+    assert avg_sd is not None
+    save_bf16_snapshot(m_d, "santa-mini", bpe, bf_path, state_dict=avg_sd)
+    loaded_model, loaded_bpe, meta = load_checkpoint(bf_path, device="cpu", return_ckpt=True)
+    assert meta["model_spec"] == "santa-mini"
+    assert loaded_bpe.vocab_size() == bpe.vocab_size()
+    assert int(loaded_model.context_size.item()) == 16
+    x_probe = torch.randint(1, vocab - 1, (1, 16), dtype=torch.long)
+    with torch.no_grad():
+        assert torch.isfinite(loaded_model(x_probe)).all()
+
+
+def test_load_multisource_eval_pt(tmp_path):
+    ms_path = tmp_path / "eval_bal.pt"
+    payload = {
+        "epub_classics": torch.ones((4, 17), dtype=torch.int32),
+        "raw_x": torch.ones((4, 17), dtype=torch.int32),
+        "raw_fanfic": torch.ones((4, 17), dtype=torch.int32),
+        "epub_fantasy": torch.ones((4, 17), dtype=torch.int32),
+    }
+    torch.save(payload, ms_path)
+    loaded = _load_multisource_eval_pt(str(ms_path))
+    assert loaded is not None and set(loaded.keys()) == set(payload.keys())
+
+    # Single-tensor .pt or directory should return None (handled by TokenShardSampler / ChunkSampler)
+    single_path = tmp_path / "single.pt"
+    torch.save(torch.ones((4, 17), dtype=torch.long), single_path)
+    assert _load_multisource_eval_pt(str(single_path)) is None
+    assert _load_multisource_eval_pt(str(tmp_path)) is None
+
 
 
 

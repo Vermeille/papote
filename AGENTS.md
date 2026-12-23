@@ -4,7 +4,7 @@ This repository contains a from‑scratch PyTorch implementation of language-mod
 training, evaluation, Soul probing, and mechanistic interpretability tooling.
 The `papote` package houses core modules; `model_specs` defines canonical
 architecture ladders; `benchmarks/` stores locked evaluation assets and reference
-scores; and `scripts/` holds shard-building, Santa training, and Trackio sync CLIs.
+scores; and `scripts/` holds shard-building and Trackio sync CLIs.
 
 ## Navigation
 - Use `rg` (ripgrep) to search through the source tree.
@@ -28,17 +28,18 @@ scores; and `scripts/` holds shard-building, Santa training, and Trackio sync CL
   checks) with Qwen/SmolLM2/Santa reference leaderboard.
 - `papote/mech.py` – mechanistic interpretability suite (`gates`, `rope` phantom
   gradients, `norms` & positional BPB, and exact Direct Logit Attribution `dla`).
-- `papote/train.py`, `papote/swa.py`, `papote/select_subset.py` – general WSD +
-  Muon/AdamW trainer, checkpoint averaging (`v_only` / `weights_only`), and
-  offline file-level BPB subset selection.
+- `papote/train.py`, `papote/swa.py`, `papote/select_subset.py` – canonical WSD +
+  Muon/AdamW trainer (atomic checkpoints, exact shard-cursor resume, Flash/cuDNN
+  SDPA guards, locked multi-source `eval*.pt` logging, SWA decay warmup,
+  replay-safe `h2e-bpb v2`, `--save-bf16` / `--end-swa`), checkpoint averaging
+  (`v_only` / `weights_only`), and offline file-level BPB subset selection.
 - `papote/sampler.py`, `papote/inspector.py`, `papote/server.py`, `papote/chat.py`,
   `papote/interactive.py` – sampling helpers, Model Inspector tracing/web workbench
   (`papote/templates/inspector.html`, `papote/static/inspector.{css,js}`), and CLI REPLs.
 - `model_specs/fim.py` – canonical `fim-*` and `santa-*` (`santa-mini` through
   `santa-m-wide`) architecture definitions.
-- `scripts/build_fr_shard.py`, `scripts/train_santa.py`, `scripts/sync_trackio.py`
-  – zero-leakage `uint16` shard builder, Santa WSD + SWA `h2e v2` trainer, and
-  idempotent Trackio uploader.
+- `scripts/build_fr_shard.py`, `scripts/sync_trackio.py`
+  – zero-leakage `uint16` shard builder and idempotent Trackio uploader.
 
 ## Environment
 This project relies on [`uv`](https://github.com/astral-sh/uv) for dependency

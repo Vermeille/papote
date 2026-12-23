@@ -63,8 +63,8 @@ Full structured reference numbers live in [benchmarks/reference_scores.json](fil
 
 ### 1. Exact UTF-8 BPB, Calibration & Bootstrap CIs (`papote.eval`)
 
-Works on both full `.pth` checkpoints (`papote.train`), compact `_bf16.pt` snapshots
-(`scripts/train_santa.py`), and any HuggingFace causal LM (`--hf-model`):
+Works on full `.pth` checkpoints and compact `_bf16.pt` snapshots from
+`papote.train`, as well as any HuggingFace causal LM (`--hf-model`):
 
 ```bash
 # Show canonical Santa + Qwen + SmolLM2 leaderboard
@@ -116,41 +116,53 @@ uv run python scripts/build_fr_shard.py \
     --out-dir generated/santa_m/data
 ```
 
-### 2. Train Santa with WSD + SWA + Replay-Safe `h2e v2` (`scripts/train_santa.py`)
+### 2. Canonical Unified Trainer (`papote.train`), SWA (`papote.swa`) & Offline Subset Selection
+
+`papote.train` handles both raw text directories (with `EXPERIMENTS` like `fim`,
+`randomcase`, and ABF `--ctx 2048 --rope-base 50000` context extension) and
+pre-tokenized `.u16` shards (with exact crash-safe `shard_cursor` resume, atomic
+checkpoints, Flash/cuDNN SDPA guards, locked multi-source `eval*.pt` Trackio
+logging, width-scaled `--lr-scale`, SWA decay warmup, replay-safe `h2e-bpb v2`,
+and `--save-bf16` / `--end-swa N` snapshots):
 
 ```bash
-# Fast 3-point LR sweep on shard tail (leaves offset=0 unseen)
-uv run python scripts/train_santa.py --mode lr_probe --model santa-m-wide
+# Stage 1: Santa WSD Warmup+Stable pretraining on a .u16 shard with locked multi-source eval
+uv run python -m papote.train \
+    --model santa-m-wide --bpe benchmarks/assets/general_16k_bpe.json \
+    --data generated/santa_m/data/fr_train_512.u16 \
+    --test-dir benchmarks/assets/eval512_balanced.pt \
+    --schedule wsd --phase ws --chinchilla-factor 0.8 \
+    --lr-scale 0.85 --batch-size 16 --global-batch-size 16384 \
+    --output-dir model_santa_m_ws --save-bf16
 
-# Full WSD pretraining (atomic rolling --resume + permanent WS checkpoint)
-uv run python scripts/train_santa.py --mode train --model santa-m-wide --lr-scale 0.85 --resume
+# Average the tail of WS checkpoints (v_only preserves AdamW second moments)
+uv run python -m papote.swa model_santa_m_ws/ --mode v_only -o model_santa_m_ws/swa_ws.pth
 
-# Two-stage SWA -> low-LR (0.16x -> 0.05x) replay-safe h2e v2 + endSWA4 decay
-uv run python scripts/train_santa.py --mode swa_h2e_v2 --model santa-m-wide \
-    --swa-ckpt generated/santa_m/ckpts/santa_m_wide_swa10_ws_bf16.pt \
-    --ws-opt-ckpt generated/santa_m/ckpts/santa_m_wide_ws_971m_full.pt
+# Stage 2: Low-LR (0.16x -> 0.05x) replay-safe h2e-bpb v2 decay + endSWA4 snapshot
+uv run python -m papote.train \
+    --model santa-m-wide --resume model_santa_m_ws/swa_ws.pth \
+    --data generated/santa_m/data/fr_train_512.u16 \
+    --test-dir benchmarks/assets/eval512_balanced.pt \
+    --schedule wsd --phase decay --decay-iters 29632 --decay-warmup-iters 400 \
+    --lr-scale 0.85 --decay-start-frac 0.16 --decay-floor-frac 0.05 \
+    --decay-curriculum h2e-bpb \
+    --curriculum-hard-band 1.00,1.35 --curriculum-easy-band 0.88,1.08 \
+    --curriculum-replay-band 1.08,1.35 --curriculum-replay-frac 0.15625 \
+    --output-dir model_santa_m_h2e_v2 --save-bf16 --end-swa 4
+
+# Single-command directory training & offline BPB subset selection
+uv run python -m papote.train --model santa-xs --bpe benchmarks/assets/general_16k_bpe.json \
+    --data data/ --schedule wsd --phase full --decay-curriculum h2e --output-dir model_run
+uv run python -m papote.select_subset --checkpoint model_run/ckpt_final.pth --data data/ --output clean.txt
 ```
 
-To sync JSONL logs to a Trackio server (`TRACKIO_SPACE_ID` / `TRACKIO_WRITE_TOKEN`):
+To sync offline JSONL logs to a Trackio server (`TRACKIO_SPACE_ID` / `TRACKIO_WRITE_TOKEN`):
 
 ```bash
 uv run python scripts/sync_trackio.py \
     --project mylm-santa-m \
     --name santa-m-wide-swa10-h2e-v2 \
     --metrics-jsonl generated/santa_m/swa_h2e_v2_metrics.jsonl
-```
-
-### 3. General Trainer (`papote.train`), SWA (`papote.swa`) & Offline Subset Selection
-
-For training directly from directories of text files (with online `h2e` curriculum,
-`--ctx 2048 --rope-base 50000` ABF context extension, or offline file scoring):
-
-```bash
-uv run python -m papote.train --model santa-xs --bpe benchmarks/assets/general_16k_bpe.json \
-    --data data/ --schedule wsd --phase full --decay-curriculum h2e --output-dir model_run
-
-uv run python -m papote.swa model_run/ -o model_run/swa.pth
-uv run python -m papote.select_subset --checkpoint model_run/swa.pth --data data/ --output clean.txt
 ```
 
 ## Interactive Model Inspector, Prompting, Chat & Research Docs

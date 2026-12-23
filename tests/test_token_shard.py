@@ -106,3 +106,74 @@ def test_train_accepts_token_shards_and_eval_flags(tmp_path, monkeypatch):
     train_loader = make_recipe.call_args.args[3]
     assert isinstance(train_loader.dataset, data.TokenShardSampler)
     assert train_loader.num_workers == 0
+
+
+def test_token_shard_cursor_state_dict_resume_and_subpool(tmp_path):
+    shard_path = tmp_path / "train.u16"
+    arr = np.arange(20 * 5, dtype=np.uint16).reshape(20, 5)
+    arr.tofile(shard_path)
+    (tmp_path / "train.json").write_text(
+        json.dumps({"n_chunks": 20, "chunk_len": 5}), encoding="utf-8"
+    )
+
+    # Sub-pool [4, 14) -> exactly 10 chunks (rows 4..13)
+    s1 = data.TokenShardSampler(
+        shard_path, num_tokens=5, shuffle="after_first", seed=77, start_chunk=4, end_chunk=14
+    )
+    assert len(s1) == 10
+    it1 = iter(s1)
+    first3 = [next(it1)[0].tolist() for _ in range(3)]
+    assert first3 == [arr[i, :-1].astype(np.int64).tolist() for i in range(4, 7)]
+    assert s1.cursor == 7
+    sd = s1.state_dict()
+
+    # Resume into fresh sampler -> continues from exact chunk 7..13 without repeating 4..6
+    s2 = data.TokenShardSampler(
+        shard_path, num_tokens=5, shuffle="after_first", seed=77, start_chunk=4, end_chunk=14
+    )
+    s2.load_state_dict(sd)
+    rest_ep0 = [x.tolist() for x, _ in s2]
+    assert rest_ep0 == [arr[i, :-1].astype(np.int64).tolist() for i in range(7, 14)]
+
+    # Mid-epoch-1 deterministic shuffle resume
+    it_ep1_ref = iter(
+        data.TokenShardSampler(
+            shard_path, num_tokens=5, shuffle="after_first", seed=77, start_chunk=4, end_chunk=14
+        )
+    )
+    # Advance ref through epoch 0
+    _ = list(it_ep1_ref)
+    s_ref = data.TokenShardSampler(
+        shard_path, num_tokens=5, shuffle="after_first", seed=77, start_chunk=4, end_chunk=14
+    )
+    _ = list(s_ref)
+    full_ep1 = [x.tolist() for x, _ in s_ref]
+
+    it2 = iter(s2)
+    ep1_head = [next(it2)[0].tolist() for _ in range(4)]
+    sd_ep1 = s2.state_dict()
+    s3 = data.TokenShardSampler(
+        shard_path, num_tokens=5, shuffle="after_first", seed=77, start_chunk=4, end_chunk=14
+    )
+    s3.load_state_dict(sd_ep1)
+    ep1_tail = [x.tolist() for x, _ in s3]
+    assert ep1_head + ep1_tail == full_ep1
+
+    # DDP rank parity cursor resume (world_size=2)
+    r0 = data.TokenShardSampler(shard_path, num_tokens=5, rank=0, world_size=2, shuffle=False, start_chunk=4, end_chunk=14)
+    r1 = data.TokenShardSampler(shard_path, num_tokens=5, rank=1, world_size=2, shuffle=False, start_chunk=4, end_chunk=14)
+    it_r0, it_r1 = iter(r0), iter(r1)
+    head0 = [next(it_r0)[0].tolist() for _ in range(2)]
+    head1 = [next(it_r1)[0].tolist() for _ in range(2)]
+    sd0, sd1 = r0.state_dict(), r1.state_dict()
+
+    r0_b = data.TokenShardSampler(shard_path, num_tokens=5, rank=0, world_size=2, shuffle=False, start_chunk=4, end_chunk=14)
+    r1_b = data.TokenShardSampler(shard_path, num_tokens=5, rank=1, world_size=2, shuffle=False, start_chunk=4, end_chunk=14)
+    r0_b.load_state_dict(sd0)
+    r1_b.load_state_dict(sd1)
+    tail0 = [x.tolist() for x, _ in r0_b]
+    tail1 = [x.tolist() for x, _ in r1_b]
+    expected_all = [arr[i, :-1].astype(np.int64).tolist() for i in range(4, 14)]
+    assert sorted(head0 + tail0 + head1 + tail1) == sorted(expected_all)
+    assert len(head0 + tail0) == 5 and len(head1 + tail1) == 5
+
