@@ -268,12 +268,19 @@ class ScaledSinosoidal(SinusoidalPositional):
 
 
 class SelfAttention(nn.Module):
-    """Causal multi-head / GQA self-attention with optional Qwen gate and Santa posterior gate.
+    """Causal multi-head / GQA self-attention with optional Qwen gate, Santa posterior gate,
+    K-only L2 normalization, and zero-initialized query projection.
 
     Canonical Santa attention:
       - `gate_mode="elementwise"`: Qwen input-dependent sigmoid gate `sigmoid(g)` fused in `qkv`.
       - `post_gate="feat64"`, `post_gate_mul=True`, `post_gate_act="sigmoid"`, `post_gate_norm=False`:
         per-head posterior gate `sigmoid(att @ W_go + b_go)` multiplying `att * sigmoid(g)`.
+      - `k_norm=True`: L2-normalizes keys per head in FP32 after RoPE (`k_hat = k / ||k||_2`,
+        leaving `q` unnormalized as dynamic per-query inverse temperature) with `scale=1.0`,
+        100% compatible with native Flash/cuDNN SDPA.
+      - `zero_q_init=True`: zero-initializes the query projection slice of `qkv` (`W_q=0, b_q=0`)
+        so every head starts at exact uniform causal attention (`1/(i+1)`) and anneals sharpness
+        smoothly as `||q||_2` grows.
       - Optional `v_head_size` (asymmetric V width) and `num_kv_heads` (GQA/MQA via `enable_gqa`).
     """
 
@@ -293,6 +300,8 @@ class SelfAttention(nn.Module):
         post_gate_act: str = "sigmoid",
         v_head_size: int | None = None,
         num_kv_heads: int | None = None,
+        k_norm: bool = False,
+        zero_q_init: bool = False,
     ):
         super().__init__()
         self.num_heads = int(num_heads)
@@ -304,6 +313,8 @@ class SelfAttention(nn.Module):
         self.head_size = int(head_size)
         self.v_head_size = self.head_size if v_head_size is None else int(v_head_size)
         self.bf16_sdpa = bool(bf16_sdpa)
+        self.k_norm = bool(k_norm)
+        self.zero_q_init = bool(zero_q_init)
         self.gate_mode = str(gate_mode)
         if self.gate_mode not in ("elementwise", "none"):
             raise ValueError(f"Unknown gate_mode {self.gate_mode!r}; expected 'elementwise' or 'none'")
@@ -323,6 +334,11 @@ class SelfAttention(nn.Module):
 
         qkv_out = inner_q + inner_k + inner_v_kv + (inner_v if self.gate_mode == "elementwise" else 0)
         self.qkv = fan_in_init(nn.Linear(hidden_size, qkv_out))
+        if self.zero_q_init:
+            with torch.no_grad():
+                self.qkv.weight[:inner_q].zero_()
+                if self.qkv.bias is not None:
+                    self.qkv.bias[:inner_q].zero_()
 
         if self.post_gate == "feat64":
             # 3D (h, dv, dv) -> AdamW decay (wd=0.1); zero-init makes post_gate a smooth no-op at step 0.
@@ -373,13 +389,18 @@ class SelfAttention(nn.Module):
 
         q, k, v = self.rotary(q, k, v, positions=positions)
 
+        sdpa_scale = None
+        if self.k_norm:
+            k = F.normalize(k.float(), dim=-1, eps=1e-6).to(q.dtype)
+            sdpa_scale = 1.0
+
         if self.bf16_sdpa:
             att = F.scaled_dot_product_attention(
-                q, k, v, is_causal=kv_cache is None, enable_gqa=(h_kv != h)
+                q, k, v, is_causal=kv_cache is None, scale=sdpa_scale, enable_gqa=(h_kv != h)
             ).to(x.dtype)
         else:
             att = F.scaled_dot_product_attention(
-                q.float(), k.float(), v.float(), is_causal=kv_cache is None, enable_gqa=(h_kv != h)
+                q.float(), k.float(), v.float(), is_causal=kv_cache is None, scale=sdpa_scale, enable_gqa=(h_kv != h)
             ).to(x.dtype)
 
         if self.post_gate == "feat64":
@@ -468,6 +489,8 @@ class TransformerBlock(nn.Module):
         post_gate_act: str = "sigmoid",
         v_head_size: int | None = None,
         num_kv_heads: int | None = None,
+        k_norm: bool = False,
+        zero_q_init: bool = False,
     ):
         super().__init__()
         eff_mlp_dim = default_swiglu_dim(hidden_size) if mlp_dim is None else int(mlp_dim)
@@ -487,6 +510,8 @@ class TransformerBlock(nn.Module):
             post_gate_act=post_gate_act,
             v_head_size=v_head_size,
             num_kv_heads=num_kv_heads,
+            k_norm=k_norm,
+            zero_q_init=zero_q_init,
         )
         self.canon_a = Canon(hidden_size, 4)
         self.layer_norm2 = RMSNorm(hidden_size, elementwise_affine=True)
@@ -558,10 +583,17 @@ class Transformer(nn.Module):
         post_gate_act: str = "sigmoid",
         v_head_size: int | None = None,
         num_kv_heads: int | None = None,
+        k_norm: bool = False,
+        zero_q_init: bool = False,
     ):
         super().__init__()
         self.register_buffer("context_size", torch.tensor(context_size))
         self.register_buffer("rotary_flag", torch.tensor(rotary))
+        self.k_norm = bool(k_norm)
+        self.zero_q_init = bool(zero_q_init)
+        if self.k_norm:
+            # Persisted only when enabled so legacy k_norm=False checkpoints stay 100% strict-compatible.
+            self.register_buffer("k_norm_flag", torch.tensor(True))
         self.bf16_sdpa = bool(bf16_sdpa)
         self.chunked_ce = bool(chunked_ce)
         self.dense_residual = bool(dense_residual)
@@ -595,6 +627,8 @@ class Transformer(nn.Module):
                     post_gate_act=self.post_gate_act,
                     v_head_size=self.v_head_size,
                     num_kv_heads=self.num_kv_heads,
+                    k_norm=self.k_norm,
+                    zero_q_init=self.zero_q_init,
                 )
                 for _ in range(num_layers)
             ]
@@ -803,6 +837,26 @@ def _extract_state_dict(checkpoint: dict) -> dict[str, torch.Tensor]:
     return {k.replace("_orig_mod.", ""): v for k, v in raw.items()}
 
 
+def checkpoint_has_k_norm(checkpoint: dict) -> bool:
+    """Detect whether a saved checkpoint was trained with K-only L2 normalization.
+
+    Returns ``False`` for all legacy checkpoints that predate ``k_norm`` even when
+    rebuilding a ``santa-*`` spec whose new default is ``k_norm=True``.
+    """
+    state = _extract_state_dict(checkpoint)
+    kn_key = next((k for k in state.keys() if k == "k_norm_flag" or k.endswith(".k_norm_flag")), None)
+    if kn_key is not None:
+        return bool(state[kn_key].item())
+    if "k_norm" in checkpoint:
+        return bool(checkpoint["k_norm"])
+    if "knorm_attn" in checkpoint:
+        return bool(checkpoint["knorm_attn"])
+    cfg = checkpoint.get("cfg")
+    if isinstance(cfg, dict) and "k_norm" in cfg:
+        return bool(cfg["k_norm"])
+    return False
+
+
 def transformer_from_checkpoint(checkpoint: dict) -> Transformer:
     """Rebuild a :class:`Transformer` from either a `papote.train` `.pth` or compact `_bf16.pt` checkpoint."""
     state = _extract_state_dict(checkpoint)
@@ -814,12 +868,15 @@ def transformer_from_checkpoint(checkpoint: dict) -> Transformer:
     rot_key = next((k for k in state.keys() if k == "rotary_flag" or k.endswith(".rotary_flag")), None)
     context_len = int(checkpoint.get("context_size", int(state[ctx_key]) if ctx_key is not None else 512))
     rotary = bool(state[rot_key].item()) if rot_key is not None else True
+    k_norm = checkpoint_has_k_norm(checkpoint)
 
     ff_key = next(
         (k for k, v in state.items() if k.endswith(".feed_forward.2.weight") and v.ndim == 2),
         None,
     )
-    extra = {"mlp_dim": int(state[ff_key].shape[1])} if ff_key is not None else {}
+    extra: dict = {"k_norm": k_norm}
+    if ff_key is not None:
+        extra["mlp_dim"] = int(state[ff_key].shape[1])
 
     model_name = checkpoint.get("model_type") or checkpoint.get("model_spec")
     if model_name is not None and model_name in list_models():
@@ -840,8 +897,9 @@ def load_checkpoint(
     """Load any Papote checkpoint (``.pth`` or compact ``_bf16.pt``) and return ``(model, bpe)``.
 
     Handles PyTorch 2.6+ ``weights_only=False``, compiled (``_orig_mod.``) and uncompiled
-    state dicts, RoPE context/base restoration, and automatic BPE fallback to
-    ``benchmarks/assets/general_16k_bpe.json`` when a compact checkpoint omits ``"bpe"``.
+    state dicts, RoPE context/base restoration, legacy vs ``k_norm`` Santa compatibility,
+    and automatic BPE fallback to ``benchmarks/assets/general_16k_bpe.json`` when a compact
+    checkpoint omits ``"bpe"``.
     """
     import __main__
     from papote.bpe import BPE
@@ -864,6 +922,8 @@ def load_checkpoint(
 
     model = transformer_from_checkpoint(checkpoint)
     state = _extract_state_dict(checkpoint)
+    if getattr(model, "k_norm", False) and "k_norm_flag" not in state:
+        state["k_norm_flag"] = torch.tensor(True)
     if dtype is not None:
         state = {k: (v.to(dtype) if v.is_floating_point() else v) for k, v in state.items()}
     model.load_state_dict(state, strict=True)

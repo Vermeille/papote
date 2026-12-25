@@ -353,7 +353,11 @@ def analyze_rope_phantom(
                         qr = (q * eq.cos() + _rotate_half(q) * eq.sin()) * torch.cat((dr_q, dr_q), dim=-1).exp()
                         kr = (k * ek.cos() + _rotate_half(k) * ek.sin()) * torch.cat((dr_k, dr_k), dim=-1).exp()
 
-                        scores = torch.matmul(qr, kr.transpose(-2, -1)) * (hd ** -0.5)
+                        if getattr(self, "k_norm", False):
+                            kr_eff = F.normalize(kr, dim=-1, eps=1e-6)
+                            scores = torch.matmul(qr, kr_eff.transpose(-2, -1))
+                        else:
+                            scores = torch.matmul(qr, kr.transpose(-2, -1)) * (hd ** -0.5)
                         s_hook = torch.zeros_like(scores, requires_grad=True)
                         scores = (scores + s_hook).masked_fill(causal_mask[:l, :l].view(1, 1, l, l), float("-inf"))
                         attn = torch.softmax(scores, dim=-1)
@@ -746,7 +750,11 @@ def analyze_dla(
                     k = k.repeat_interleave(rep, dim=1)
                     v = v.repeat_interleave(rep, dim=1)
 
-                scores = torch.matmul(q.float(), k.float().transpose(-2, -1)) * (hd ** -0.5)
+                if getattr(mod, "k_norm", False):
+                    k = F.normalize(k.float(), dim=-1, eps=1e-6).to(q.dtype)
+                    scores = torch.matmul(q.float(), k.float().transpose(-2, -1))
+                else:
+                    scores = torch.matmul(q.float(), k.float().transpose(-2, -1)) * (hd ** -0.5)
                 cmask = torch.triu(torch.ones(l, l, device=x.device, dtype=torch.bool), diagonal=1)
                 aw = F.softmax(scores.masked_fill(cmask, float("-inf")), dim=-1)
                 att = torch.matmul(aw, v.float()).to(x.dtype)

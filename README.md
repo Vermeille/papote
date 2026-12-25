@@ -15,14 +15,15 @@ uv run pytest
 
 ## The Santa Architecture
 
-Papote's canonical architecture (**Santa**) combines four validated upgrades over a
+Papote's canonical architecture (**Santa**) combines five validated upgrades over a
 standard RoPE + SwiGLU decoder, trained with width-scaled **Muon + AdamW** and
 `torch.compile` + BF16 Flash/cuDNN SDPA:
 
 1. **Canon-4 local causal depthwise convolutions** (`Canon(d, k=4)`) before attention and MLP.
 2. **Qwen input-dependent attention gate** (`sigmoid(W_g x)` fused into `qkv`).
 3. **Santa per-head posterior gate** (`sigmoid(att @ W_go + b_go)` with `W_go ∈ R^{H × d_v × d_v}`, zero-initialized so step 0 is a smooth no-op).
-4. **Dense scalar residual routing** (`dense_alphas`), where every sublayer and the final readout take a learned linear combination of all prior sublayer outputs (zero final RMSNorm, making Direct Logit Attribution exact).
+4. **K-only L2 key normalization & zero-query init** (`k_norm=True`: `k_hat = k / ||k||_2` in FP32 with `scale=1.0`, leaving `||q||_2` as dynamic per-query inverse temperature at full Flash/cuDNN speed; `zero_q_init=True`: `W_q=0, b_q=0` at step 0 for uniform initial causal attention).
+5. **Dense scalar residual routing** (`dense_alphas`), where every sublayer and the final readout take a learned linear combination of all prior sublayer outputs (zero final RMSNorm, making Direct Logit Attribution exact).
 
 Canonical specs in [model_specs/fim.py](file:///home/vermeille/papote/model_specs/fim.py):
 

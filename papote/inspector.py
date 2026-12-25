@@ -215,6 +215,7 @@ def model_summary(
         "gate_mode": str(model.gate_mode),
         "post_gate": str(model.post_gate),
         "post_gate_norm": bool(model.post_gate_norm),
+        "k_norm": bool(getattr(model, "k_norm", False)),
         "dense_residual": bool(model.dense_residual),
         "params_total": tot_p,
         "params_backbone": bb_p,
@@ -685,7 +686,11 @@ def trace_prompt_xray(
                     k = k.repeat_interleave(rep, dim=1)
                     v = v.repeat_interleave(rep, dim=1)
 
-                scores = torch.matmul(q.float(), k.float().transpose(-2, -1)) * (hd ** -0.5)
+                if getattr(mod, "k_norm", False):
+                    k = F.normalize(k.float(), dim=-1, eps=1e-6).to(q.dtype)
+                    scores = torch.matmul(q.float(), k.float().transpose(-2, -1))
+                else:
+                    scores = torch.matmul(q.float(), k.float().transpose(-2, -1)) * (hd ** -0.5)
                 cmask = torch.triu(torch.ones(l, l, device=x.device, dtype=torch.bool), diagonal=1)
                 aw = F.softmax(scores.masked_fill(cmask, float("-inf")), dim=-1)
                 att = torch.matmul(aw, v.float()).to(x.dtype)

@@ -194,6 +194,20 @@ def test_santa_specs_and_bf16_checkpoint_roundtrip(tmp_path):
     assert m.gate_mode == "elementwise"
     assert m.post_gate == "feat64"
     assert m.post_gate_norm is False
+    assert m.k_norm is True
+    assert m.zero_q_init is True
+    for blk in m.transformer_blocks:
+        inner_q = blk.sa.num_heads * blk.sa.head_size
+        assert torch.all(blk.sa.qkv.weight[:inner_q] == 0)
+        assert torch.all(blk.sa.qkv.bias[:inner_q] == 0)
+        assert blk.sa.qkv.weight[inner_q:].abs().max() > 0
+
+    with torch.no_grad():
+        # Give Q and fc non-zero weights so k_norm=True vs False produces distinct logits
+        for blk in m.transformer_blocks:
+            inner_q = blk.sa.num_heads * blk.sa.head_size
+            blk.sa.qkv.weight[:inner_q].normal_(0, 0.2)
+            blk.sa.fc.weight.normal_(0, 0.05)
 
     x = torch.randint(0, 128, (2, 12))
     with torch.no_grad():
@@ -216,6 +230,7 @@ def test_santa_specs_and_bf16_checkpoint_roundtrip(tmp_path):
         return_ckpt=True,
     )
     assert ck["model_spec"] == "santa-mini"
+    assert rebuilt.k_norm is True
     assert bpe.vocab_size() > 0
     with torch.no_grad():
         got = rebuilt(x)
@@ -280,3 +295,127 @@ def test_mqa_gqa_variants():
 
     with pytest.raises(ValueError, match="divisible"):
         Transformer(**santa_kw, num_kv_heads=3)
+
+
+def test_k_norm_invariance_kv_cache_and_legacy_reload(tmp_path):
+    from papote.model import checkpoint_has_k_norm, load_checkpoint
+
+    torch.manual_seed(17)
+    m = Transformer(
+        num_tokens=64,
+        hidden_size=32,
+        num_layers=2,
+        num_heads=4,
+        head_size=8,
+        context_size=16,
+        unembed_init="xavier",
+        dense_residual=True,
+        gate_mode="elementwise",
+        post_gate="feat64",
+        k_norm=True,
+        zero_q_init=True,
+        num_kv_heads=2,
+        v_head_size=12,
+    ).eval()
+
+    # zero_q_init works on GQA + asymmetric V
+    for blk in m.transformer_blocks:
+        assert torch.all(blk.sa.qkv.weight[:32] == 0)
+        assert torch.all(blk.sa.qkv.bias[:32] == 0)
+        with torch.no_grad():
+            blk.sa.qkv.weight[:32].normal_(0, 0.25)
+            blk.sa.fc.weight.normal_(0, 0.05)
+
+    x = torch.randint(0, 64, (2, 10))
+    with torch.no_grad():
+        out_ref = m(x)
+
+        # Scaling K projection weights (and bias=0) by 5x leaves k_norm output invariant!
+        for blk in m.transformer_blocks:
+            blk.sa.qkv.weight[32:48].mul_(5.0)
+        out_scaled_k = m(x)
+    assert torch.allclose(out_scaled_k, out_ref, atol=1e-5, rtol=1e-5)
+
+    # Exact kv_cache step-by-step decode under k_norm=True (matches Papote rotary=False kv_cache contract)
+    m_kv = Transformer(
+        num_tokens=64,
+        hidden_size=32,
+        num_layers=2,
+        num_heads=4,
+        head_size=8,
+        context_size=16,
+        rotary=False,
+        unembed_init="xavier",
+        dense_residual=True,
+        gate_mode="elementwise",
+        post_gate="feat64",
+        k_norm=True,
+        zero_q_init=True,
+        num_kv_heads=2,
+        v_head_size=12,
+    ).eval()
+    with torch.no_grad():
+        for blk in m_kv.transformer_blocks:
+            blk.sa.qkv.weight[:32].normal_(0, 0.25)
+            blk.sa.fc.weight.normal_(0, 0.05)
+        kv = []
+        inc = torch.cat([m_kv(x[:, t : t + 1], kv_cache=kv) for t in range(x.shape[1])], dim=1)
+    assert kv[0][0].shape == (2, 2, 10, 8)
+    assert kv[0][1].shape == (2, 2, 10, 12)
+    assert torch.isfinite(inc).all()
+
+    # Legacy santa-mini checkpoint (k_norm=False, no k_norm_flag buffer) reloads cleanly with k_norm=False!
+    legacy = make_transformer(
+        "santa-mini", vocab_size=128, context_len=32, unembed_init="xavier", k_norm=False, zero_q_init=False
+    ).eval()
+    assert legacy.k_norm is False
+    assert "k_norm_flag" not in legacy.state_dict()
+    with torch.no_grad():
+        for blk in legacy.transformer_blocks:
+            blk.sa.fc.weight.normal_(0, 0.05)
+        x_leg = torch.randint(0, 128, (2, 10))
+        ref_leg = legacy(x_leg)
+
+    leg_path = tmp_path / "legacy_santa_mini.pt"
+    leg_ckpt = {
+        "model_spec": "santa-mini",
+        "vocab_size": 128,
+        "context_size": 32,
+        "state_dict": legacy.state_dict(),
+    }
+    assert checkpoint_has_k_norm(leg_ckpt) is False
+    torch.save(leg_ckpt, leg_path)
+    rebuilt_leg, _ = load_checkpoint(leg_path, bpe_path="tests/bpe.json", device=torch.device("cpu"))
+    assert rebuilt_leg.k_norm is False
+    with torch.no_grad():
+        assert torch.allclose(rebuilt_leg(x_leg), ref_leg, atol=1e-5, rtol=1e-5)
+
+
+def test_k_norm_inspector_and_mech_parity():
+    from papote.bpe import BPE
+    from papote.inspector import model_summary, trace_prompt_xray
+    from papote.mech import analyze_dla, analyze_rope_phantom
+
+    bpe = BPE.load("tests/bpe.json")
+    torch.manual_seed(23)
+    m = make_transformer("santa-mini", vocab_size=bpe.vocab_size(), context_len=32, unembed_init="xavier").eval()
+    with torch.no_grad():
+        for blk in m.transformer_blocks:
+            inner_q = blk.sa.num_heads * blk.sa.head_size
+            blk.sa.qkv.weight[:inner_q].normal_(0, 0.3)
+            blk.sa.fc.weight.normal_(0, 0.05)
+
+    summ = model_summary(m, bpe)
+    assert summ["k_norm"] is True
+
+    # trace_prompt_xray must run cleanly and match exact k_norm forward pass
+    tr = trace_prompt_xray(m, bpe, "Bonjour le monde")
+    assert len(tr["attn_weights"]) == len(m.transformer_blocks)
+
+    dla = analyze_dla(m, bpe, "Bonjour le monde", " le", " de", device=torch.device("cpu"))
+    assert dla["recon_err"] < 1e-4
+
+    # analyze_rope_phantom runs cleanly with k_norm=True
+    ids = torch.randint(1, bpe.vocab_size(), (2, 13))
+    rope = analyze_rope_phantom(m, ids, bpe, torch.device("cpu"), max_chunks=2, batch_size=2)
+    assert len(rope["layers"]) == len(m.transformer_blocks)

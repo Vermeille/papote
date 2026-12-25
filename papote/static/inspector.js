@@ -116,6 +116,7 @@ function renderModelPills(m) {
   const feats = [
     m.gate_mode === "elementwise" ? "Qwen" : null,
     m.post_gate === "feat64" ? "PostGate" : null,
+    m.k_norm ? "KNorm" : null,
     m.dense_residual ? "Dense" : null,
   ].filter(Boolean).join("+") || "Plain";
   const vram = m.vram ? ` · ${Math.round(m.vram.allocated_mb)}/${Math.round(m.vram.total_mb)} MB` : "";

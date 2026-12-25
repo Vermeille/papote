@@ -15,7 +15,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 import torchelie.callbacks as tcb
 from contextlib import nullcontext
 from papote.sampler import Sampler, default_sampler
-from papote.model import list_models, make_transformer
+from papote.model import checkpoint_has_k_norm, list_models, make_transformer
 import papote.data_utils as data
 from papote.bpe import BPE
 import papote.metrics as metrics
@@ -155,9 +155,13 @@ def save_bf16_snapshot(
         }
     )
     models = list_models()
+    cfg = dict(models[model_size]) if model_size in models else None
+    if cfg is not None and hasattr(basem, "k_norm"):
+        cfg["k_norm"] = bool(basem.k_norm)
     payload = {
         "model_spec": model_size,
-        "cfg": dict(models[model_size]) if model_size in models else None,
+        "cfg": cfg,
+        "k_norm": bool(getattr(basem, "k_norm", False)),
         "vocab_size": bpe.vocab_size(),
         "context_size": int(basem.context_size.item()) if hasattr(basem, "context_size") else 512,
         "bpe": bpe.state_dict(),
@@ -1329,6 +1333,7 @@ def train(
     ACCUMULATION = int(max(1, round(FULL_BS / (LOCAL_BS * CTX * world_size))))
 
     resume_ckpt = None
+    checkpoint = None
     if resume is not None:
         if pretrained is not None:
             raise ValueError("Cannot specify both --resume and --pretrained")
@@ -1351,6 +1356,8 @@ def train(
     token_bytes = torch.tensor(bpe.token_byte_lengths(), device=device)
 
     make_kwargs = {"rope_base": float(rope_base)} if rope_base is not None else {}
+    if checkpoint is not None:
+        make_kwargs["k_norm"] = checkpoint_has_k_norm(checkpoint)
     basem = make_transformer(
         model_size,
         len(bpe.vocab),

@@ -3,6 +3,8 @@
 Santa architecture (locked-in baseline):
   Qwen elementwise attention gate (`gate_mode="elementwise"`)
   + multiplicative sigmoid per-head posterior gate (`post_gate="feat64"`, `post_gate_norm=False`)
+  + K-only L2-normalized keys (`k_norm=True`, `scale=1.0`, Q unnormalized, native Flash/cuDNN SDPA)
+  + zero-initialized query projection (`zero_q_init=True`: `W_q=0, b_q=0` at step 0)
   + plain sublayer-granular dense residual (`dense_residual=True`).
 
 The `santa-*-wide` ladder targets consumer-GPU wall-clock efficiency (`D/L ~ 85-105`,
@@ -15,6 +17,8 @@ _SANTA_BASE = {
     "post_gate_mul": True,
     "post_gate_act": "sigmoid",
     "post_gate_norm": False,
+    "k_norm": True,
+    "zero_q_init": True,
 }
 
 

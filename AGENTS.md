@@ -15,10 +15,11 @@ scores; and `scripts/` holds shard-building and Trackio sync CLIs.
 
 ## Important files and classes
 - `papote/model.py` – canonical `Transformer`, `TransformerBlock`, `SelfAttention`
-  (Qwen input gate, Santa `feat64` sigmoid posterior gate, optional GQA and
+  (Qwen input gate, Santa `feat64` sigmoid posterior gate, K-only L2 key
+  normalization `k_norm` with `scale=1.0`, `zero_q_init`, optional GQA and
   asymmetric `v_head_size`), `Canon`, `Rotary` (with ABF `extend_context`),
   `dense_residual`, and unified `load_checkpoint` (supports both `.pth` and
-  compact `_bf16.pt` snapshots).
+  compact `_bf16.pt` snapshots with legacy `k_norm=False` compatibility).
 - `papote/bpe.py` – HuggingFace `tokenizers`-backed BPE wrapper (`BPE`) with
   byte-length accounting for exact UTF-8 BPB.
 - `papote/eval.py` – canonical UTF-8 BPB, calibration (`ent_bpb`, `gap`, `T*`),
