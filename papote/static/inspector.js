@@ -29,6 +29,47 @@ const APP = {
 
 const $ = (id) => document.getElementById(id);
 
+function isMobileViewport() {
+  return window.innerWidth <= 820;
+}
+
+function isPhoneViewport() {
+  return window.innerWidth <= 768;
+}
+
+function isTouchInput(ev) {
+  return (ev && ev.pointerType === "touch") || window.matchMedia("(hover: none)").matches || isPhoneViewport();
+}
+
+function setTopbarDrawer(open) {
+  const bar = $("topbar");
+  const btn = $("btn-mobile-ckpt");
+  if (!bar || !btn) return;
+  bar.classList.toggle("drawer-open", !!open);
+  btn.setAttribute("aria-expanded", open ? "true" : "false");
+}
+
+function openTokenSheet() {
+  if (!isMobileViewport()) return;
+  $("token-drawer")?.classList.add("sheet-open");
+  $("drawer-backdrop")?.classList.add("open");
+}
+
+function closeTokenSheet() {
+  $("token-drawer")?.classList.remove("sheet-open");
+  $("drawer-backdrop")?.classList.remove("open");
+}
+
+function updateSamplerSummary() {
+  const el = $("sampler-summary-pills");
+  if (!el) return;
+  const t = parseFloat($("sl-temp").value).toFixed(2);
+  const p = parseFloat($("sl-topp").value).toFixed(2);
+  const k = $("sl-topk").value;
+  const m = $("sl-maxtok").value;
+  el.textContent = `T=${t} · p=${p} · k=${k} · ${m}t`;
+}
+
 function esc(s) {
   return String(s ?? "")
     .replace(/&/g, "&amp;")
@@ -82,8 +123,14 @@ function initTheme() {
 }
 
 function switchTab(tabName) {
+  closeTokenSheet();
+  setTopbarDrawer(false);
   document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
   document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tabName}`));
+  const activeTab = document.querySelector(`.tab[data-tab="${tabName}"]`);
+  if (activeTab && isPhoneViewport()) {
+    activeTab.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+  }
   if (tabName === "anatomy" && !APP.gatesLoaded && APP.status?.model?.loaded) {
     loadGatesAnatomy();
   }
@@ -109,10 +156,13 @@ function initTabs() {
 
 function renderModelPills(m) {
   const el = $("model-pills");
+  const mobLbl = $("mobile-model-lbl");
   if (!m || !m.loaded) {
     el.innerHTML = `<span class="pill pill-warn">No checkpoint loaded</span>`;
+    if (mobLbl) mobLbl.textContent = "Load Model";
     return;
   }
+  if (mobLbl) mobLbl.textContent = `${m.model_spec} · ${m.params_total_m}M`;
   const feats = [
     m.gate_mode === "elementwise" ? "Qwen" : null,
     m.post_gate === "feat64" ? "PostGate" : null,
@@ -178,6 +228,7 @@ async function loadCheckpointUI() {
     APP.liveEval = null;
     renderModelPills(res.model);
     toast(`Loaded ${res.model.ckpt_name} on ${res.model.device}`);
+    setTopbarDrawer(false);
     await refreshStatus();
     if (document.querySelector(".tab.active")?.dataset.tab === "anatomy") {
       loadGatesAnatomy();
@@ -269,7 +320,8 @@ function fullStreamText() {
   return APP.tokens.map((t) => t.text).join("");
 }
 
-function selectToken(idx) {
+function selectToken(idx, opts = {}) {
+  const { openSheet = true } = opts;
   APP.selectedTokIdx = idx;
   document.querySelectorAll("#token-stream .tok.selected").forEach((el) => el.classList.remove("selected"));
   const active = document.querySelector(`#token-stream .tok[data-idx="${idx}"]`);
@@ -306,11 +358,12 @@ function selectToken(idx) {
       <button id="btn-ti-attn" class="btn btn-sm btn-secondary">Attention @ pos →</button>
       <button id="btn-ti-dla" class="btn btn-sm btn-secondary">DLA on token →</button>
     </div>
-    <div class="sub-label">Top-10 candidates <small>(click any to branch!)</small>:</div>
+    <div class="sub-label">Top-10 candidates <small>(tap any to branch!)</small>:</div>
     <div class="bar-list" id="ti-alt-bars">${bars || '<span class="muted">No distribution for first token.</span>'}</div>
   `;
 
   $("btn-ti-attn").onclick = () => {
+    closeTokenSheet();
     const txt = fullStreamText();
     $("attn-prompt").value = txt;
     const hasSoh = $("chk-soh").checked;
@@ -319,6 +372,7 @@ function selectToken(idx) {
     runTrace(Math.max(0, idx + (hasSoh ? 0 : -1)));
   };
   $("btn-ti-dla").onclick = () => {
+    closeTokenSheet();
     const pref = prefixTextBefore(idx);
     if (!pref) return toast("Select a token after position 0 for DLA.", true);
     $("dla-prompt").value = pref;
@@ -330,6 +384,7 @@ function selectToken(idx) {
   };
   document.querySelectorAll("#ti-alt-bars .bar-row.clickable").forEach((row) => {
     row.onclick = () => {
+      closeTokenSheet();
       const altText = row.dataset.alt;
       const branched = prefixTextBefore(idx) + altText;
       $("gen-prompt").value = branched;
@@ -337,6 +392,7 @@ function selectToken(idx) {
       runGenerate();
     };
   });
+  if (openSheet) openTokenSheet();
 }
 
 async function runGenerate() {
@@ -427,7 +483,7 @@ async function runGenerate() {
             toast(`Saved generated/${ev.saved_file}`);
             refreshStatus();
           }
-          if (APP.tokens.length) selectToken(APP.tokens.length - 1);
+          if (APP.tokens.length) selectToken(APP.tokens.length - 1, { openSheet: false });
         }
       }
     }
@@ -596,7 +652,7 @@ function renderGateHeatmap(d) {
   const W = padL + H * cw + 10;
   const Ht = padT + L * ch + 10;
 
-  let svg = `<svg viewBox="0 0 ${W} ${Ht}" width="${W}" height="${Ht}" style="font-family:var(--mono)">`;
+  let svg = `<svg viewBox="0 0 ${W} ${Ht}" style="width:100%;min-width:${Math.min(W, 340)}px;max-width:${W}px;height:auto;font-family:var(--mono)">`;
   for (let h = 0; h < H; h++) {
     svg += `<text x="${padL + h * cw + cw / 2}" y="15" text-anchor="middle" fill="var(--muted)" font-size="10">H${h}</text>`;
   }
@@ -786,7 +842,8 @@ function renderAttnMatrixSVG(d) {
   const W = padL + T * cell + 20;
   const H = padT + T * cell + 16;
 
-  let svg = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;max-width:${Math.max(W, 640)}px;font-family:var(--mono)">`;
+  const minW = Math.min(W, Math.max(360, T * Math.max(cell, 13) + padL));
+  let svg = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;min-width:${minW}px;max-width:${Math.max(W, 640)}px;height:auto;font-family:var(--mono)">`;
   // Column labels (Keys)
   for (let c = 0; c < T; c++) {
     const tok = d.tokens[off + c];
@@ -819,15 +876,40 @@ function renderAttnMatrixSVG(d) {
   stage.innerHTML = svg;
 
   const readout = $("attn-hover-readout");
-  readout.textContent = `L${layer}.H${head} (${T}×${T}) · click any cell or row to set query pos`;
+  let lastTappedKey = null;
+  const showCellReadout = (rc, withTraceBtn = false) => {
+    const q = parseInt(rc.dataset.q, 10);
+    const k = parseInt(rc.dataset.k, 10);
+    const w = parseFloat(rc.dataset.w) * 100;
+    const msg = `L${layer}.H${head} · p${q}(${fmtTok(d.tokens[q]?.text)}) → p${k}(${fmtTok(d.tokens[k]?.text)}) : ${w.toFixed(1)}%`;
+    if (withTraceBtn) {
+      readout.innerHTML = `${esc(msg)} <button type="button" class="link-chip" id="btn-mat-trace-q">Set query p${q}</button>`;
+      $("btn-mat-trace-q").onclick = () => runTrace(q);
+    } else {
+      readout.textContent = msg;
+    }
+  };
+  readout.textContent = isPhoneViewport()
+    ? `L${layer}.H${head} (${T}×${T}) · tap cell to inspect weight · tap row label to trace`
+    : `L${layer}.H${head} (${T}×${T}) · hover cell for weight · click cell or row to set query pos`;
   stage.querySelectorAll(".mcell").forEach((rc) => {
-    rc.onmouseenter = () => {
+    rc.onmouseenter = () => showCellReadout(rc, false);
+    rc.addEventListener("click", (ev) => {
       const q = parseInt(rc.dataset.q, 10);
-      const k = parseInt(rc.dataset.k, 10);
-      const w = parseFloat(rc.dataset.w) * 100;
-      readout.textContent = `L${layer}.H${head} · p${q}(${JSON.stringify(d.tokens[q]?.text)}) → p${k}(${JSON.stringify(d.tokens[k]?.text)}) : ${w.toFixed(1)}%`;
-    };
-    rc.onclick = () => runTrace(parseInt(rc.dataset.q, 10));
+      const cellKey = `${rc.dataset.q}:${rc.dataset.k}`;
+      if (isTouchInput(ev)) {
+        stage.querySelectorAll(".mcell.active").forEach((el) => el.classList.remove("active"));
+        rc.classList.add("active");
+        if (lastTappedKey === cellKey) {
+          runTrace(q);
+        } else {
+          lastTappedKey = cellKey;
+          showCellReadout(rc, true);
+        }
+      } else {
+        runTrace(q);
+      }
+    });
   });
   stage.querySelectorAll(".mat-row-lbl").forEach((lb) => {
     lb.onclick = () => runTrace(parseInt(lb.dataset.q, 10));
@@ -848,11 +930,12 @@ function renderAttnArcsSVG(d) {
   const T = mat0.length;
   const startR = Math.max(0, T - 48);
   const visN = T - startR;
-  const rowH = 22;
+  const narrow = window.innerWidth <= 640;
+  const rowH = narrow ? 24 : 22;
   const padY = 26;
-  const leftX = 165;
-  const rightX = 635;
-  const W = 820;
+  const leftX = narrow ? 124 : 165;
+  const rightX = narrow ? 416 : 635;
+  const W = narrow ? 540 : 820;
   const H = padY * 2 + visN * rowH;
 
   const headsToDraw = APP.multiHeadArcs ? Array.from({ length: d.num_heads }, (_, i) => i) : [head];
@@ -903,22 +986,25 @@ function renderAttnArcsSVG(d) {
     const pos = off + r;
     const y = padY + (r - startR) * rowH + 4;
     const isQ = pos === d.query_pos;
-    const txt = `p${pos} ${fmtTok(d.tokens[pos]?.text || "").slice(0, 14)}`;
+    const txt = `p${pos} ${fmtTok(d.tokens[pos]?.text || "").slice(0, narrow ? 10 : 14)}`;
     labelsSvg += `<text class="arc-tok arc-q" data-pos="${pos}" x="${leftX}" y="${y}" text-anchor="end" fill="${isQ ? "var(--warn)" : "var(--ink)"}" font-weight="${isQ ? 700 : 400}">${esc(txt)}</text>`;
     labelsSvg += `<text class="arc-tok arc-k" data-pos="${pos}" x="${rightX}" y="${y}" text-anchor="start" fill="var(--ink)">${esc(txt)}</text>`;
   }
 
-  stage.innerHTML = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;max-width:${W}px">${linesSvg}${labelsSvg}</svg>`;
+  stage.innerHTML = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;min-width:${narrow ? 360 : 540}px;max-width:${W}px;height:auto">${linesSvg}${labelsSvg}</svg>`;
 
   const readout = $("attn-hover-readout");
-  readout.textContent = APP.multiHeadArcs
-    ? `All ${d.num_heads} heads in L${layer} · hover any token on left or right to isolate`
-    : `L${layer}.H${head} · hover any Query (left) or Key (right) token to isolate arcs`;
+  const defaultReadout = APP.multiHeadArcs
+    ? `All ${d.num_heads} heads in L${layer} · ${isPhoneViewport() ? "tap" : "hover"} any token on left or right to isolate`
+    : `L${layer}.H${head} · ${isPhoneViewport() ? "tap" : "hover"} any Query (left) or Key (right) token to isolate arcs`;
+  readout.textContent = defaultReadout;
+  let pinned = null;
 
-  const applyHover = (side, pos) => {
+  const applyHover = (side, pos, showAction = false) => {
     const lines = stage.querySelectorAll(".arc-line");
     if (pos == null) {
       lines.forEach((p) => { p.style.opacity = p.dataset.baseop; });
+      readout.textContent = defaultReadout;
       return;
     }
     const matched = [];
@@ -932,17 +1018,48 @@ function renderAttnArcsSVG(d) {
       const other = side === "q" ? `→p${m.k}(${fmtTok(d.tokens[m.k]?.text)})` : `←p${m.q}(${fmtTok(d.tokens[m.q]?.text)})`;
       return `${APP.multiHeadArcs ? "H" + m.h + ":" : ""}${other} ${Math.round(m.w * 100)}%`;
     }).join("  ");
-    readout.textContent = `p${pos}(${fmtTok(d.tokens[pos]?.text)}) ${topStr || "(no edges above threshold)"}`;
+    const txtMsg = `p${pos}(${fmtTok(d.tokens[pos]?.text)}) ${topStr || "(no edges above threshold)"}`;
+    if (showAction) {
+      const traceBtn = side === "q" ? ` <button type="button" class="link-chip" id="btn-arc-trace">Set query p${pos}</button>` : "";
+      readout.innerHTML = `${esc(txtMsg)}${traceBtn} <button type="button" class="link-chip" id="btn-arc-clear">Reset</button>`;
+      if (side === "q") $("btn-arc-trace").onclick = () => runTrace(pos);
+      $("btn-arc-clear").onclick = () => { pinned = null; applyHover(null, null); };
+    } else {
+      readout.textContent = txtMsg;
+    }
   };
 
   stage.querySelectorAll(".arc-q").forEach((el) => {
-    el.onmouseenter = () => applyHover("q", parseInt(el.dataset.pos, 10));
-    el.onmouseleave = () => applyHover(null, null);
-    el.onclick = () => runTrace(parseInt(el.dataset.pos, 10));
+    const pos = parseInt(el.dataset.pos, 10);
+    el.onmouseenter = () => { if (!pinned) applyHover("q", pos, false); };
+    el.onmouseleave = () => { if (!pinned) applyHover(null, null, false); };
+    el.addEventListener("click", (ev) => {
+      if (isTouchInput(ev)) {
+        if (pinned && pinned.side === "q" && pinned.pos === pos) {
+          pinned = null;
+          applyHover(null, null);
+        } else {
+          pinned = { side: "q", pos };
+          applyHover("q", pos, true);
+        }
+      } else {
+        runTrace(pos);
+      }
+    });
   });
   stage.querySelectorAll(".arc-k").forEach((el) => {
-    el.onmouseenter = () => applyHover("k", parseInt(el.dataset.pos, 10));
-    el.onmouseleave = () => applyHover(null, null);
+    const pos = parseInt(el.dataset.pos, 10);
+    el.onmouseenter = () => { if (!pinned) applyHover("k", pos, false); };
+    el.onmouseleave = () => { if (!pinned) applyHover(null, null, false); };
+    el.addEventListener("click", () => {
+      if (pinned && pinned.side === "k" && pinned.pos === pos) {
+        pinned = null;
+        applyHover(null, null);
+      } else {
+        pinned = { side: "k", pos };
+        applyHover("k", pos, true);
+      }
+    });
   });
 }
 
@@ -1102,7 +1219,7 @@ function renderDla(r) {
   const bw = Math.max(12, Math.floor(plotW / rows.length) - 6);
   const step = plotW / rows.length;
 
-  let svg = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;font-family:var(--mono)">`;
+  let svg = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;min-width:600px;height:auto;font-family:var(--mono)">`;
   svg += `<line x1="${padL}" y1="${midY}" x2="${W - padR}" y2="${midY}" stroke="var(--border-hi)" stroke-width="1"/>`;
   svg += `<text x="${padL - 6}" y="${padT + 8}" text-anchor="end" fill="var(--good)" font-size="10">+${maxAbs.toFixed(2)}</text>`;
   svg += `<text x="${padL - 6}" y="${midY + 4}" text-anchor="end" fill="var(--muted)" font-size="10">0</text>`;
@@ -1203,19 +1320,20 @@ function renderPairsRefChart(refs, livePairs = null) {
   for (const r of refs || []) {
     items.push({ name: r.name, all: r.pairs_all_pct, soul: r.pairs_soul_pct, live: false });
   }
+  const narrow = window.innerWidth <= 560;
   const rowH = 30;
-  const W = 540;
+  const W = narrow ? 430 : 540;
   const H = 26 + items.length * rowH;
-  const lblW = 215;
-  const barW = W - lblW - 55;
+  const lblW = narrow ? 158 : 215;
+  const barW = W - lblW - 52;
 
-  let svg = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;font-family:var(--mono)">`;
+  let svg = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;min-width:${narrow ? 340 : 420}px;height:auto;font-family:var(--mono)">`;
   svg += `<text x="${lblW}" y="14" fill="var(--accent)" font-size="10">■ ALL (40)</text>`;
   svg += `<text x="${lblW + 85}" y="14" fill="var(--violet)" font-size="10">■ SOUL (24)</text>`;
   items.forEach((it, i) => {
     const y = 24 + i * rowH;
     const fillLbl = it.live ? "var(--accent)" : "var(--ink)";
-    svg += `<text x="${lblW - 8}" y="${y + 16}" text-anchor="end" fill="${fillLbl}" font-weight="${it.live ? 700 : 400}" font-size="10.5">${esc(it.name.slice(0, 30))}</text>`;
+    svg += `<text x="${lblW - 8}" y="${y + 16}" text-anchor="end" fill="${fillLbl}" font-weight="${it.live ? 700 : 400}" font-size="10.5">${esc(it.name.slice(0, narrow ? 22 : 30))}</text>`;
     const wA = (it.all / 100) * barW;
     const wS = (it.soul / 100) * barW;
     svg += `<rect x="${lblW}" y="${y + 2}" width="${wA}" height="9" rx="3" fill="${it.live ? "var(--good)" : "var(--accent)"}" opacity="0.9"/>`;
@@ -1718,7 +1836,43 @@ async function init() {
     ["sl-maxtok", "val-maxtok", (v) => v],
   ];
   sliders.forEach(([sId, vId, fn]) => {
-    $(sId).addEventListener("input", () => { $(vId).textContent = fn($(sId).value); });
+    $(sId).addEventListener("input", () => {
+      $(vId).textContent = fn($(sId).value);
+      updateSamplerSummary();
+    });
+  });
+  updateSamplerSummary();
+
+  // Mobile drawers & compact initial fold on phones
+  $("btn-mobile-ckpt")?.addEventListener("click", () => {
+    const isOpen = $("topbar")?.classList.contains("drawer-open");
+    setTopbarDrawer(!isOpen);
+  });
+  $("btn-close-drawer")?.addEventListener("click", closeTokenSheet);
+  $("drawer-backdrop")?.addEventListener("click", closeTokenSheet);
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      closeTokenSheet();
+      setTopbarDrawer(false);
+    }
+  });
+  if (isPhoneViewport()) {
+    $("sampler-details")?.removeAttribute("open");
+    $("saved-box")?.removeAttribute("open");
+  }
+  let lastNarrow = window.innerWidth <= 640;
+  window.addEventListener("resize", () => {
+    if (!isMobileViewport()) closeTokenSheet();
+    if (!isPhoneViewport()) {
+      setTopbarDrawer(false);
+      $("sampler-details")?.setAttribute("open", "");
+    }
+    const nowNarrow = window.innerWidth <= 640;
+    if (nowNarrow !== lastNarrow) {
+      lastNarrow = nowNarrow;
+      if (APP.traceData) renderHeadAttentionViz(APP.traceData);
+      if (APP.catalog) renderPairsRefChart(APP.catalog.references, APP.pairsData);
+    }
   });
 
   // Color modes

@@ -2,19 +2,25 @@
 <html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>Papote // Model Inspector</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='inspector.css') }}" />
 </head>
 <body>
-  <header class="topbar">
+  <header class="topbar" id="topbar">
     <div class="brand">
       <span class="brand-dot"></span>
       <span class="brand-title">PAPOTE</span>
       <span class="brand-sub">MODEL INSPECTOR</span>
     </div>
 
-    <div class="ckpt-bar">
+    <div class="mobile-bar-actions">
+      <button id="btn-mobile-ckpt" class="btn btn-sm btn-secondary" type="button" aria-expanded="false" aria-controls="ckpt-bar">
+        <span id="mobile-model-lbl">Model</span> <span class="caret">▾</span>
+      </button>
+    </div>
+
+    <div class="ckpt-bar" id="ckpt-bar">
       <select id="ckpt-select" title="Discovered local checkpoints"></select>
       <input id="ckpt-custom" type="text" placeholder="or custom path (.pt / .pth)..." />
       <select id="device-select" title="Target device">
@@ -25,10 +31,11 @@
       <button id="btn-load-ckpt" class="btn btn-primary">Load</button>
     </div>
 
-    <div class="topbar-right">
-      <div id="model-pills" class="pill-strip">
-        <span class="pill pill-muted">No model loaded</span>
-      </div>
+    <div id="model-pills" class="pill-strip">
+      <span class="pill pill-muted">No model loaded</span>
+    </div>
+
+    <div class="topbar-theme">
       <button id="btn-theme" class="btn btn-ghost" title="Toggle Dark Lab / Light Editorial theme">☀</button>
     </div>
   </header>
@@ -51,7 +58,7 @@
         <aside class="panel controls-rail">
           <div class="panel-head">
             <h2>Prompt &amp; Sampler</h2>
-            <span class="hint">Ctrl+Enter to run</span>
+            <span class="hint hint-desktop">Ctrl+Enter to run</span>
           </div>
 
           <div id="prompt-presets" class="chip-row"></div>
@@ -66,39 +73,46 @@
             <button id="btn-clear" class="btn btn-ghost">Clear</button>
           </div>
 
-          <div class="slider-group">
-            <label>
-              <span>Temperature <small>(0 = greedy)</small></span>
-              <strong id="val-temp">0.80</strong>
-            </label>
-            <input id="sl-temp" type="range" min="0" max="2.0" step="0.02" value="0.80" />
+          <details id="sampler-details" class="sampler-details" open>
+            <summary class="sampler-summary">
+              <span>Sampler Settings</span>
+              <span id="sampler-summary-pills" class="sampler-summary-pills">T=0.80 · p=0.92 · k=50 · 180t</span>
+            </summary>
 
-            <label><span>Top-P (nucleus)</span><strong id="val-topp">0.92</strong></label>
-            <input id="sl-topp" type="range" min="0.10" max="1.00" step="0.01" value="0.92" />
+            <div class="slider-group">
+              <label>
+                <span>Temperature <small>(0 = greedy)</small></span>
+                <strong id="val-temp">0.80</strong>
+              </label>
+              <input id="sl-temp" type="range" min="0" max="2.0" step="0.02" value="0.80" />
 
-            <label><span>Top-K <small>(0 = off)</small></span><strong id="val-topk">50</strong></label>
-            <input id="sl-topk" type="range" min="0" max="200" step="1" value="50" />
+              <label><span>Top-P (nucleus)</span><strong id="val-topp">0.92</strong></label>
+              <input id="sl-topp" type="range" min="0.10" max="1.00" step="0.01" value="0.92" />
 
-            <label><span>Repeat Penalty</span><strong id="val-rep">1.00</strong></label>
-            <input id="sl-rep" type="range" min="1.00" max="1.40" step="0.02" value="1.00" />
+              <label><span>Top-K <small>(0 = off)</small></span><strong id="val-topk">50</strong></label>
+              <input id="sl-topk" type="range" min="0" max="200" step="1" value="50" />
 
-            <label><span>Prompt CFG <small>(1.0 = off)</small></span><strong id="val-cfg">1.0</strong></label>
-            <input id="sl-cfg" type="range" min="1.0" max="5.0" step="0.1" value="1.0" />
+              <label><span>Repeat Penalty</span><strong id="val-rep">1.00</strong></label>
+              <input id="sl-rep" type="range" min="1.00" max="1.40" step="0.02" value="1.00" />
 
-            <label><span>Max New Tokens</span><strong id="val-maxtok">180</strong></label>
-            <input id="sl-maxtok" type="range" min="16" max="512" step="8" value="180" />
-          </div>
+              <label><span>Prompt CFG <small>(1.0 = off)</small></span><strong id="val-cfg">1.0</strong></label>
+              <input id="sl-cfg" type="range" min="1.0" max="5.0" step="0.1" value="1.0" />
 
-          <div class="inline-opts">
-            <label class="field-sm">
-              <span>Seed</span>
-              <input id="inp-seed" type="number" placeholder="random" />
-            </label>
-            <label class="check-row"><input id="chk-soh" type="checkbox" checked /> Prepend <code>&lt;|SOH|&gt;</code></label>
-            <label class="check-row"><input id="chk-save" type="checkbox" /> Save to <code>generated/</code></label>
-          </div>
+              <label><span>Max New Tokens</span><strong id="val-maxtok">180</strong></label>
+              <input id="sl-maxtok" type="range" min="16" max="512" step="8" value="180" />
+            </div>
 
-          <details class="saved-box" open>
+            <div class="inline-opts">
+              <label class="field-sm">
+                <span>Seed</span>
+                <input id="inp-seed" type="number" placeholder="random" />
+              </label>
+              <label class="check-row"><input id="chk-soh" type="checkbox" checked /> Prepend <code>&lt;|SOH|&gt;</code></label>
+              <label class="check-row"><input id="chk-save" type="checkbox" /> Save to <code>generated/</code></label>
+            </div>
+          </details>
+
+          <details id="saved-box" class="saved-box" open>
             <summary>Saved Generations (<span id="saved-count">{{ saved_files|length }}</span>)</summary>
             <ul id="saved-list" class="saved-list">
               {% for filename in saved_files %}
@@ -139,10 +153,15 @@
           <div id="color-legend" class="legend-bar"></div>
         </section>
 
-        <aside class="panel token-drawer">
+        <div id="drawer-backdrop" class="drawer-backdrop" aria-hidden="true"></div>
+        <aside id="token-drawer" class="panel token-drawer">
+          <div class="sheet-handle" aria-hidden="true"></div>
           <div class="panel-head">
             <h2>Token Inspector</h2>
-            <span id="ti-badge" class="pill pill-muted">Click any token</span>
+            <div class="btn-row-inline">
+              <span id="ti-badge" class="pill pill-muted">Click any token</span>
+              <button id="btn-close-drawer" class="btn btn-sm btn-ghost sheet-close" type="button" aria-label="Close token inspector">✕</button>
+            </div>
           </div>
           <div id="token-inspector-body" class="ti-body">
             <p class="muted">Click any token in the stream to view:</p>
