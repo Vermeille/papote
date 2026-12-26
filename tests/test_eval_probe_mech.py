@@ -134,16 +134,16 @@ def test_probe_v2_audit_lexicon_and_minimal_pairs():
 
 
 def test_probe_v2_char_turn_tracking_and_dialogue_rollouts():
-    assert len(CHAR_PAIRS) == 70
+    assert len(CHAR_PAIRS) == 80
     assert len(DIALOGUE_SCENES) == 8
     stage_axes = [ax for axes in CHAR_STAGES.values() for ax in axes]
     assert set(stage_axes) == set(CHAR_AXES_ORDER) and len(stage_axes) == len(CHAR_AXES_ORDER)
-    assert sum(1 for p in CHAR_PAIRS if p.same_gender) >= 60
+    assert sum(1 for p in CHAR_PAIRS if p.same_gender) >= 65
 
     bpe = BPE.load(str(Path(__file__).with_name("bpe.json")))
     model = _tiny_santa(len(bpe.vocab))
     cp = run_char_pairs(model, bpe, torch.device("cpu"), is_hf=False, n_boot=200)
-    assert cp["n_pairs"] == 70 and cp["n_queries"] == 140
+    assert cp["n_pairs"] == 80 and cp["n_queries"] == 160
     assert set(cp["by_axis"].keys()) == set(CHAR_AXES_ORDER)
     assert set(cp["by_stage"].keys()) == set(CHAR_STAGES.keys())
     assert cp["readiness"]["verdict"] in ("PRE_TURN", "SYNTAX_ONLY", "CHAT_READY", "PLOT_COT_READY")
@@ -167,7 +167,8 @@ def test_probe_v2_char_turn_tracking_and_dialogue_rollouts():
     assert assess_chat_readiness(_fake((90.0, 2.5), (83.0, 1.9), (77.0, 1.5), {ax: 80.0 for ax in CHAR_AXES_ORDER}))["verdict"] == "PLOT_COT_READY"
     assert assess_chat_readiness(
         _fake((80.0, 1.8), (70.0, 1.1), (40.0, 0.3), {
-            "turn_mechanics": 80.0, "attr_binding": 70.0, "role_agency": 70.0, "script_dialogue": 70.0,
+            "turn_mechanics": 80.0, "attr_binding": 70.0, "role_agency": 70.0,
+            "script_dialogue": 70.0, "prose_attribution": 70.0,
             "turn_parity": 40.0, "deixis_flip": 40.0, "epistemic_split": 40.0,
         })
     )["verdict"] == "CHAT_READY"

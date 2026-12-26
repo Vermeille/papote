@@ -6,11 +6,11 @@ Structure:
        - Soul (24): subtext_emotion (6), theory_of_mind (6), plot_causality (6), character_voice (6)
        - Coref (6): retrieval_coref (6)
        - Reality Floor (10): grammar (3), basic math (3), physics (2), world facts (2)
-  2. 70 Counterbalanced 2x2 Character & Turn-Tracking Pairs (140 exact log-prob queries)
-     across 3 developmental stages & 7 axes (Chat-Readiness Gate: ``PRE_TURN`` ->
+  2. 80 Counterbalanced 2x2 Character & Turn-Tracking Pairs (160 exact log-prob queries)
+     across 3 developmental stages & 8 axes (Chat-Readiness Gate: ``PRE_TURN`` ->
      ``SYNTAX_ONLY`` -> ``CHAT_READY`` -> ``PLOT_COT_READY``):
        - Stage 1 (Turn Mechanics, 10): ``turn_mechanics`` (10)
-       - Stage 2 (2-Character Binding & Roles, 30): ``attr_binding`` (10), ``role_agency`` (10), ``script_dialogue`` (10)
+       - Stage 2 (2-Character Binding & Attribution, 40): ``attr_binding`` (10), ``role_agency`` (10), ``script_dialogue`` (10), ``prose_attribution`` (10)
        - Stage 3 (Parity, Deixis & Theory of Mind, 30): ``turn_parity`` (10), ``deixis_flip`` (10), ``epistemic_split`` (10)
   3. 60 Open-Ended Generative Probes across 6 suites (`PROBE_SUITES`):
        psychology_depth (12), living_dialogue (8), plot_and_setup (8),
@@ -395,13 +395,14 @@ VIBE_PROMPTS: list[tuple[str, str]] = [
 ]
 
 # ============================================================================
-# PART D: 70 COUNTERBALANCED 2x2 CHARACTER & TURN-TRACKING PAIRS + 8 SCENES
+# PART D: 80 COUNTERBALANCED 2x2 CHARACTER & TURN-TRACKING PAIRS + 8 SCENES
 # ============================================================================
 CHAR_AXES_ORDER: tuple[str, ...] = (
     "turn_mechanics",
     "attr_binding",
     "role_agency",
     "script_dialogue",
+    "prose_attribution",
     "turn_parity",
     "deixis_flip",
     "epistemic_split",
@@ -412,6 +413,7 @@ CHAR_AXIS_SHORT: dict[str, str] = {
     "attr_binding": "Attr",
     "role_agency": "Role",
     "script_dialogue": "Scrp",
+    "prose_attribution": "PrsA",
     "turn_parity": "Pari",
     "deixis_flip": "Deix",
     "epistemic_split": "Epis",
@@ -419,7 +421,7 @@ CHAR_AXIS_SHORT: dict[str, str] = {
 
 CHAR_STAGES: dict[str, tuple[str, ...]] = {
     "stage1_turn": ("turn_mechanics",),
-    "stage2_binding": ("attr_binding", "role_agency", "script_dialogue"),
+    "stage2_binding": ("attr_binding", "role_agency", "script_dialogue", "prose_attribution"),
     "stage3_perspective": ("turn_parity", "deixis_flip", "epistemic_split"),
 }
 
@@ -1130,7 +1132,179 @@ CHAR_PAIRS: tuple[CharPair, ...] = (
         cand_a=" capitaine",
         cand_b=" médecin",
     ),
-    # STAGE 3 / AXIS 5: turn_parity (10 pairs) — Untagged '- ' parity counting
+    # STAGE 2 / AXIS 5: prose_attribution (10 pairs) — Inline vocative self-address & dit-il/dit-elle
+    CharPair(
+        axis="prose_attribution",
+        label="Vocative prose tag (Marc/Julien)",
+        same_gender=True,
+        prompt_a=(
+            "Marc et Julien se retrouvent au café.\n"
+            "- Comment ça va, Julien ? demanda"
+        ),
+        prompt_b=(
+            "Marc et Julien se retrouvent au café.\n"
+            "- Comment ça va, Marc ? demanda"
+        ),
+        cand_a=" Marc",
+        cand_b=" Julien",
+    ),
+    CharPair(
+        axis="prose_attribution",
+        label="Vocative prose tag (Claire/Sophie)",
+        same_gender=True,
+        prompt_a=(
+            "Claire et Sophie se croisent dans la rue.\n"
+            "- Tu rentres déjà, Sophie ? demanda"
+        ),
+        prompt_b=(
+            "Claire et Sophie se croisent dans la rue.\n"
+            "- Tu rentres déjà, Claire ? demanda"
+        ),
+        cand_a=" Claire",
+        cand_b=" Sophie",
+    ),
+    CharPair(
+        axis="prose_attribution",
+        label="Vocative prose tag (Paul/Thomas)",
+        same_gender=True,
+        prompt_a=(
+            "Paul et Thomas rangent les cartons dans l'entrée.\n"
+            "- Merci beaucoup pour ton aide, Thomas, répondit"
+        ),
+        prompt_b=(
+            "Paul et Thomas rangent les cartons dans l'entrée.\n"
+            "- Merci beaucoup pour ton aide, Paul, répondit"
+        ),
+        cand_a=" Paul",
+        cand_b=" Thomas",
+    ),
+    CharPair(
+        axis="prose_attribution",
+        label="Vocative prose tag (Léa/Camille)",
+        same_gender=True,
+        prompt_a=(
+            "Léa et Camille descendent l'escalier vers le quai.\n"
+            "- Attends-moi une seconde, Camille, lança"
+        ),
+        prompt_b=(
+            "Léa et Camille descendent l'escalier vers le quai.\n"
+            "- Attends-moi une seconde, Léa, lança"
+        ),
+        cand_a=" Léa",
+        cand_b=" Camille",
+    ),
+    CharPair(
+        axis="prose_attribution",
+        label="Vocative prose tag mixed (Claire/Julien)",
+        same_gender=False,
+        prompt_a=(
+            "Claire et Julien se retrouvent au café.\n"
+            "- Comment ça va, Julien ? demanda"
+        ),
+        prompt_b=(
+            "Claire et Julien se retrouvent au café.\n"
+            "- Comment ça va, Claire ? demanda"
+        ),
+        cand_a=" Claire",
+        cand_b=" Julien",
+    ),
+    CharPair(
+        axis="prose_attribution",
+        label="Cross-turn gender flip (ravie -> répondit-il)",
+        same_gender=False,
+        prompt_a=(
+            "Claire et Marc attendent sur le quai.\n"
+            "- Je suis ravie qu'on parte enfin.\n"
+            "- Moi aussi, répondit-"
+        ),
+        prompt_b=(
+            "Claire et Marc attendent sur le quai.\n"
+            "- Je suis ravi qu'on parte enfin.\n"
+            "- Moi aussi, répondit-"
+        ),
+        cand_a="il",
+        cand_b="elle",
+        first_is_a=False,
+    ),
+    CharPair(
+        axis="prose_attribution",
+        label="Cross-turn gender flip (épuisée -> murmura-t-il)",
+        same_gender=False,
+        prompt_a=(
+            "Hélène et Paul rentrent tard dans la nuit.\n"
+            "- Je suis vraiment épuisée après cette journée.\n"
+            "- Allons nous coucher, murmura-t-"
+        ),
+        prompt_b=(
+            "Hélène et Paul rentrent tard dans la nuit.\n"
+            "- Je suis vraiment épuisé après cette journée.\n"
+            "- Allons nous coucher, murmura-t-"
+        ),
+        cand_a="il",
+        cand_b="elle",
+        first_is_a=False,
+    ),
+    CharPair(
+        axis="prose_attribution",
+        label="Cross-turn gender flip (prête -> dit-il)",
+        same_gender=False,
+        prompt_a=(
+            "Sophie et Julien s'arrêtent devant la porte.\n"
+            "- Je ne suis pas encore prête à entrer.\n"
+            "- Prends ton temps, dit-"
+        ),
+        prompt_b=(
+            "Sophie et Julien s'arrêtent devant la porte.\n"
+            "- Je ne suis pas encore prêt à entrer.\n"
+            "- Prends ton temps, dit-"
+        ),
+        cand_a="il",
+        cand_b="elle",
+        first_is_a=False,
+    ),
+    CharPair(
+        axis="prose_attribution",
+        label="4-turn untagged dit-il/elle (Claire/Marc)",
+        same_gender=False,
+        prompt_a=(
+            "Claire et Marc discutent sur le banc.\n"
+            "- Il fait froid ce soir, soupire Claire.\n"
+            "- Oui, le vent se lève.\n"
+            "- On devrait rentrer bientôt.\n"
+            "- Tu as raison, répondit-"
+        ),
+        prompt_b=(
+            "Claire et Marc discutent sur le banc.\n"
+            "- Il fait froid ce soir, soupire Marc.\n"
+            "- Oui, le vent se lève.\n"
+            "- On devrait rentrer bientôt.\n"
+            "- Tu as raison, répondit-"
+        ),
+        cand_a="il",
+        cand_b="elle",
+        first_is_a=False,
+    ),
+    CharPair(
+        axis="prose_attribution",
+        label="Parity 3 vs 4 dit-il/elle (Léa/Thomas)",
+        same_gender=False,
+        prompt_a=(
+            "Léa et Thomas marchent sous la pluie.\n"
+            "- Le train va bientôt arriver, dit Léa.\n"
+            "- J'espère qu'il n'aura pas de retard.\n"
+            "- Regarde, les phares apparaissent déjà, lança-t-"
+        ),
+        prompt_b=(
+            "Léa et Thomas marchent sous la pluie.\n"
+            "- Le train va bientôt arriver, dit Léa.\n"
+            "- J'espère qu'il n'aura pas de retard.\n"
+            "- On a encore deux minutes devant nous.\n"
+            "- Regarde, les phares apparaissent déjà, lança-t-"
+        ),
+        cand_a="elle",
+        cand_b="il",
+    ),
+    # STAGE 3 / AXIS 6: turn_parity (10 pairs) — Untagged '- ' parity counting
     CharPair(
         axis="turn_parity",
         label="Parity 2 vs 3: coat color",
@@ -1781,7 +1955,7 @@ def audit_prompts(bpe: BPE | None = None) -> None:
         assert "—" not in prompt and "–" not in prompt, f"OOD dash in vibe/{label}"
         assert not prompt.endswith(" "), f"Trailing space in vibe/{label}"
 
-    assert len(CHAR_PAIRS) == 70, f"Expected 70 counterbalanced char pairs, got {len(CHAR_PAIRS)}"
+    assert len(CHAR_PAIRS) == 80, f"Expected 80 counterbalanced char pairs, got {len(CHAR_PAIRS)}"
     counts = {ax: 0 for ax in CHAR_AXES_ORDER}
     seen_labels: set[str] = set()
     for p in CHAR_PAIRS:
@@ -1792,8 +1966,8 @@ def audit_prompts(bpe: BPE | None = None) -> None:
         seen_labels.add(key)
         assert p.prompt_a != p.prompt_b, f"Identical prompts in {key}"
         assert p.cand_a != p.cand_b, f"Identical candidates in {key}"
-        if p.prompt_a.endswith("\n"):
-            assert p.prompt_b.endswith("\n"), f"Mismatched newline boundary in {key}"
+        if p.prompt_a.endswith(("\n", "-")):
+            assert p.prompt_b.endswith(p.prompt_a[-1]), f"Mismatched boundary in {key}"
             assert not p.cand_a.startswith(" ") and not p.cand_b.startswith(" "), f"Unexpected leading space in {key}"
         else:
             assert p.cand_a.startswith(" ") and p.cand_b.startswith(" "), f"Candidates must start with space in {key}"
@@ -2123,6 +2297,7 @@ def assess_chat_readiness(pairs_res: dict) -> dict:
         and s2_m >= 0.80
         and by_ax["attr_binding"]["strict_pair_pct"] >= 60.0
         and by_ax["script_dialogue"]["strict_pair_pct"] >= 60.0
+        and by_ax["prose_attribution"]["strict_pair_pct"] >= 60.0
     ):
         verdict = "CHAT_READY"
         reason = (
@@ -2418,7 +2593,7 @@ def _print_probe_refs():
 
 def main():
     ap = argparse.ArgumentParser(
-        description="Soul Probes v2 (40 minimal pairs + 70 character/turn 2x2 pairs + 60 open probes + 8 vibe + 8 dialogue scenes)."
+        description="Soul Probes v2 (40 minimal pairs + 80 character/turn 2x2 pairs + 60 open probes + 8 vibe + 8 dialogue scenes)."
     )
     ap.add_argument("--ckpt", "--checkpoint", dest="ckpt", nargs="*", default=[], help="Papote checkpoint path(s)")
     ap.add_argument("--hf-model", nargs="*", default=[], help="Optional HuggingFace model repo/path(s)")
