@@ -273,22 +273,7 @@ class RandomPad:
         return x[:N], y[:N]
 
 
-class LogCtxLoss:
-    def __init__(self, loss):
-        self.loss = loss
-
-    def to_trackio(self):
-        values = torch.as_tensor(self.loss).detach().cpu().tolist()
-        return trackio.Table(
-            columns=["position", "value"],
-            data=[[position, value] for position, value in enumerate(values)],
-        )
-
-    def __pickle__(self):
-        return self.loss
-
-    def __unpickle__(self, loss):
-        self.loss = loss
+from papote.utils import LogCtxLoss
 
 
 class FastOptimizerCallback(tcb.Optimizer):

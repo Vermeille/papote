@@ -55,26 +55,24 @@ class BPE:
                 lengths[token_id] = len(token)
         return lengths
 
+    def to_json_str(self) -> str:
+        return self.tokenizer.to_str()
+
+    @staticmethod
+    def from_json_str(data: str) -> "BPE":
+        self = BPE()
+        self.tokenizer = Tokenizer.from_str(data)
+        return self
+
     def state_dict(self):
-        import tempfile
         import json
 
-        with tempfile.NamedTemporaryFile() as f:
-            f.close()
-            self.tokenizer.save(f.name)
-
-            with open(f.name) as fopen:
-                return json.load(fopen)
+        return json.loads(self.tokenizer.to_str())
 
     def load_state_dict(self, state_dict):
-        import tempfile
         import json
 
-        with tempfile.NamedTemporaryFile() as f:
-            f.close()
-            with open(f.name, "w") as fopen:
-                json.dump(state_dict, fopen)
-            self.tokenizer = Tokenizer.from_file(f.name)
+        self.tokenizer = Tokenizer.from_str(json.dumps(state_dict))
 
     def save(self, directory):
         self.tokenizer.save(directory)

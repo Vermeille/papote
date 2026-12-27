@@ -211,14 +211,24 @@ def test_server_api_endpoints_end_to_end(inspector_client):
     assert len(gd["gates"]["layers"]) == 2
     assert gd["dense_matrix"] is not None
 
-    # 8. Probes catalog, minimal pairs, open probe, vibe check
+    # 8. Probes catalog, minimal pairs, chat/turn pairs, open probe, vibe check, dialogue rollout
     r_cat = client.get("/api/probes/catalog")
     assert r_cat.status_code == 200
-    assert len(r_cat.get_json()["minimal_pairs"]) == 40
+    cat_d = r_cat.get_json()
+    assert len(cat_d["minimal_pairs"]) == 40
+    assert len(cat_d["char_pairs"]) == 80
+    assert len(cat_d["dialogue_scenes"]) == 8
 
     r_pairs = client.post("/api/probes/pairs", json={"force": True})
     assert r_pairs.status_code == 200
     assert r_pairs.get_json()["n_tot"] == 40
+
+    r_char = client.post("/api/probes/char", json={"force": True, "n_boot": 200})
+    assert r_char.status_code == 200
+    cd = r_char.get_json()
+    assert cd["n_pairs"] == 80 and cd["n_queries"] == 160
+    assert cd["readiness"]["verdict"] in ("PRE_TURN", "SYNTAX_ONLY", "CHAT_READY", "PLOT_COT_READY")
+    assert len(cd["by_axis"]) == 8 and len(cd["by_stage"]) == 3
 
     r_open = client.post("/api/probes/open", json={"suite": "psychology_depth", "idx": 0, "max_new_tokens": 8})
     assert r_open.status_code == 200
@@ -230,7 +240,260 @@ def test_server_api_endpoints_end_to_end(inspector_client):
     assert len(vd["scenes"]) == 1
     assert len(vd["greedy"]) == 1
 
+    r_dlg = client.post("/api/probes/dialogue", json={"indices": [0], "max_new_tokens": 10})
+    assert r_dlg.status_code == 200
+    dd = r_dlg.get_json()
+    assert len(dd["scenes"]) == 1
+    assert "mean_clean_alt_pct" in dd["summary"] and "mean_cast_fidelity_pct" in dd["summary"]
+
     # 9. Stop endpoint
     r_stop = client.post("/api/generate/stop")
     assert r_stop.status_code == 200
     assert r_stop.get_json()["ok"] is True
+
+    # 10. Low-RAM cpu-bf16 hot-reload keeps weights in bfloat16 and RoPE inv_freq in float32
+    import papote.server as srv
+
+    r_bf = client.post("/api/load", json={"path": str(ckpt_path), "device": "cpu-bf16"})
+    assert r_bf.status_code == 200
+    bf_info = r_bf.get_json()["model"]
+    assert bf_info["dtype"] == "bfloat16"
+    for blk in srv.STATE.model.transformer_blocks:
+        assert blk.sa.qkv.weight.dtype == torch.bfloat16
+        assert blk.sa.rotary.inv_freq.dtype == torch.float32
+    r_tr_bf = client.post("/api/trace", json={"text": "Bonjour tout le monde"})
+    assert r_tr_bf.status_code == 200
+
+
+def test_server_import_does_not_pull_torchelie():
+    import subprocess
+    import sys
+
+    out = subprocess.check_output(
+        [
+            sys.executable,
+            "-c",
+            "import sys, papote.model, papote.server; print('torchelie' in sys.modules)",
+        ],
+        text=True,
+    ).strip()
+    assert out == "False"
+
+
+def test_safetensors_roundtrip_self_contained_and_pickle_safe(tmp_path):
+    from papote.model import (
+        load_checkpoint,
+        peek_safetensors_metadata,
+        save_safetensors,
+        validate_checkpoint_file,
+    )
+
+    bpe = BPE.load(str(Path(__file__).with_name("bpe.json")))
+    model = _make_tiny_santa(bpe)
+    st_path = tmp_path / "tiny_santa.safetensors"
+    save_safetensors(
+        model,
+        st_path,
+        bpe=bpe,
+        model_spec="custom-tiny",
+        meta={"stage": "unit_test", "opt_step": 42},
+        dtype=torch.bfloat16,
+    )
+
+    meta = peek_safetensors_metadata(st_path)
+    assert meta["has_bpe"] is True
+    assert meta["model_spec"] == "custom-tiny"
+    assert meta["context_size"] == 64
+    assert meta["dtype"] == "bf16"
+    assert meta["params_total"] > 0
+
+    val = validate_checkpoint_file(st_path, allow_pickle=False)
+    assert val["valid"] is True and val["format"] == "safetensors"
+
+    # Load from a directory with NO benchmarks/assets/ present (100% self-contained)
+    loaded_m, loaded_bpe = load_checkpoint(st_path, device="cpu", dtype=torch.bfloat16, allow_pickle=False)
+    assert loaded_bpe.vocab_size() == bpe.vocab_size()
+    for blk in loaded_m.transformer_blocks:
+        assert blk.sa.qkv.weight.dtype == torch.bfloat16
+        assert blk.sa.rotary.inv_freq.dtype == torch.float32
+
+    x = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+    with torch.no_grad():
+        y1 = loaded_m(x).float()
+        y2 = model.to(torch.bfloat16)(x).float()
+    assert torch.allclose(y1, y2, atol=1e-4)
+
+
+def test_weights_manager_auth_idle_unload_autowake_and_assets(tmp_path, monkeypatch):
+    import io
+    import time
+    from papote.model import save_safetensors
+
+    bpe = BPE.load(str(Path(__file__).with_name("bpe.json")))
+    model = _make_tiny_santa(bpe)
+    st_src = tmp_path / "src_tiny.safetensors"
+    save_safetensors(model, st_src, bpe=bpe, model_spec="custom-tiny", dtype=torch.bfloat16)
+
+    data_root = tmp_path / "persistent_data"
+    monkeypatch.setenv("PAPOTE_DATA_DIR", str(data_root))
+    monkeypatch.setenv("PAPOTE_ADMIN_TOKEN", "s3cr3t-token")
+    monkeypatch.setenv("PAPOTE_ALLOW_PICKLE", "0")
+    monkeypatch.setenv("PAPOTE_DTYPE", "bf16")
+    monkeypatch.chdir(tmp_path)
+
+    # Isolate global server state cleanly
+    prev = (
+        server.STATE.model,
+        server.STATE.bpe,
+        server.STATE.ckpt_path,
+        server.STATE.ckpt_meta,
+        server.STATE.standby_ckpt_path,
+        server.STATE.idle_timeout_s,
+    )
+    server.STATE.unload(reason="test_reset", clear_standby=True)
+    server.STATE.idle_timeout_s = 600
+    client = server.app.test_client()
+
+    try:
+        # 1. Zero-data-dependency empty startup works cleanly
+        r_health = client.get("/api/health")
+        assert r_health.status_code == 200
+        assert r_health.get_json()["state"] == "empty"
+
+        r_st = client.get("/api/status")
+        st = r_st.get_json()
+        assert st["auth"]["required"] is True
+        assert st["auth"]["unlocked"] is False
+        assert st["auth"]["allow_pickle"] is False
+        assert st["checkpoints"] == []
+        assert st["assets"]["ev512"]["present"] is False
+
+        # 2. Mutating endpoints reject unauthenticated requests
+        r_unauth = client.post(
+            "/api/weights/upload?filename=tiny.safetensors",
+            data=st_src.read_bytes(),
+            content_type="application/octet-stream",
+        )
+        assert r_unauth.status_code == 401
+        assert client.post("/api/unload").status_code == 401
+        assert client.post("/api/settings/idle", json={"idle_timeout_s": 60}).status_code == 401
+
+        # 3. Invalid login rejected; valid login sets cookie
+        assert client.post("/api/auth/login", json={"token": "wrong"}).status_code == 401
+        r_login = client.post("/api/auth/login", json={"token": "s3cr3t-token"})
+        assert r_login.status_code == 200 and r_login.get_json()["unlocked"] is True
+
+        # 4. Reject pickled/corrupt upload when PAPOTE_ALLOW_PICKLE=0
+        r_bad = client.post(
+            "/api/weights/upload?filename=evil.pth",
+            data=b"not a real checkpoint",
+            content_type="application/octet-stream",
+        )
+        assert r_bad.status_code == 400
+        assert "disabled" in r_bad.get_json()["error"].lower()
+
+        r_corrupt = client.post(
+            "/api/weights/upload?filename=corrupt.safetensors",
+            data=b"corrupt bytes",
+            content_type="application/octet-stream",
+        )
+        assert r_corrupt.status_code == 400
+
+        # 5. Streaming raw-body safetensors upload with autoload=1
+        r_up = client.post(
+            "/api/weights/upload?filename=tiny_santa.safetensors&autoload=1",
+            data=st_src.read_bytes(),
+            content_type="application/octet-stream",
+        )
+        assert r_up.status_code == 200, r_up.get_data(as_text=True)
+        up = r_up.get_json()
+        assert up["ok"] is True
+        assert up["model"]["loaded"] is True
+        assert up["model"]["dtype"] == "bfloat16"
+
+        # 6. Manual unload puts model in standby sleeping state, then /api/trace auto-wakes seamlessly!
+        r_un = client.post("/api/unload")
+        assert r_un.status_code == 200 and r_un.get_json()["unloaded"] is True
+        assert server.STATE.model is None
+        st_sleep = client.get("/api/status").get_json()
+        assert st_sleep["memory"]["state"] == "sleeping"
+        assert st_sleep["model"]["standby_ckpt_name"] == "tiny_santa.safetensors"
+
+        r_tr = client.post("/api/trace", json={"text": "Bonjour le monde"})
+        assert r_tr.status_code == 200
+        assert server.STATE.model is not None
+
+        # 7. Background watchdog auto-unloads after idle timeout
+        server.STATE.idle_timeout_s = 1
+        server.STATE.last_activity_mono = time.monotonic() - 5.0
+        server.STATE.start_watchdog(poll_interval_s=0.05)
+        deadline = time.time() + 3.0
+        while server.STATE.runtime_status()["state"] == "loaded" and time.time() < deadline:
+            time.sleep(0.05)
+        assert server.STATE.model is None
+        assert server.STATE.runtime_status()["state"] == "sleeping"
+        assert server.STATE.last_unload_reason == "idle"
+        server.STATE.stop_watchdog()
+
+        # 8. Graceful error when ev512 not uploaded, then works immediately after uploading ev512 asset!
+        r_ev_missing = client.post("/api/eval", json={"split": "ev512"})
+        assert r_ev_missing.status_code == 400
+        assert "eval512_balanced.pt" in r_ev_missing.get_json()["error"]
+
+        ev_buf = io.BytesIO()
+        torch.save(
+            {
+                "epub_classics": torch.randint(1, 50, (2, 16), dtype=torch.long),
+                "raw_x": torch.randint(1, 50, (2, 16), dtype=torch.long),
+            },
+            ev_buf,
+        )
+        r_aup = client.post(
+            "/api/assets/upload?key=ev512",
+            data=ev_buf.getvalue(),
+            content_type="application/octet-stream",
+        )
+        assert r_aup.status_code == 200, r_aup.get_data(as_text=True)
+        assert r_aup.get_json()["assets"]["ev512"]["present"] is True
+
+        r_ev_ok = client.post("/api/eval", json={"split": "ev512"})
+        assert r_ev_ok.status_code == 200
+        assert "clean3" in r_ev_ok.get_json()
+
+        # 9. Rename + Delete managed checkpoint (also unloads cleanly!)
+        r_ren = client.post(
+            "/api/weights/rename",
+            json={"old_name": "tiny_santa.safetensors", "new_name": "tiny_renamed"},
+        )
+        assert r_ren.status_code == 200
+        assert r_ren.get_json()["new_name"] == "tiny_renamed.safetensors"
+
+        r_del = client.delete("/api/weights/tiny_renamed.safetensors")
+        assert r_del.status_code == 200
+        assert server.STATE.model is None
+        assert client.get("/api/status").get_json()["checkpoints"] == []
+
+        # 10. Delete managed asset & logout
+        assert client.delete("/api/assets/ev512").status_code == 200
+        assert client.post("/api/auth/logout").status_code == 200
+        assert client.get("/api/status").get_json()["auth"]["unlocked"] is False
+
+        # 11. Bearer header auth still works even when logged out of browser cookie
+        r_bearer = client.post(
+            "/api/settings/idle",
+            json={"idle_timeout_s": 300},
+            headers={"Authorization": "Bearer s3cr3t-token"},
+        )
+        assert r_bearer.status_code == 200 and r_bearer.get_json()["idle_timeout_s"] == 300
+    finally:
+        server.STATE.stop_watchdog()
+        server.STATE.unload(reason="test_cleanup", clear_standby=True)
+        (
+            server.STATE.model,
+            server.STATE.bpe,
+            server.STATE.ckpt_path,
+            server.STATE.ckpt_meta,
+            server.STATE.standby_ckpt_path,
+            server.STATE.idle_timeout_s,
+        ) = prev
+        server.STATE._refresh_snapshot_locked()

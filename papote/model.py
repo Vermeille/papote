@@ -1,13 +1,34 @@
+import base64
+import gzip
+import json
 import math
+import os
 from pathlib import Path
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import torchelie.utils as tu
 
+from papote.paths import resolve_asset
 
 DEFAULT_BPE_PATH = Path("benchmarks/assets/general_16k_bpe.json")
+SAFETENSORS_FORMAT_VERSION = "papote-safetensors-v1"
+
+
+def constant_init(module, val: float = 0.0):
+    """Initialize module weights to a constant (and zero bias if present)."""
+    nn.init.constant_(module.weight, val)
+    if getattr(module, "bias", None) is not None:
+        nn.init.zeros_(module.bias)
+    return module
+
+
+def xavier_init(module):
+    """Initialize module weights with Xavier normal (and zero bias if present)."""
+    nn.init.xavier_normal_(module.weight)
+    if getattr(module, "bias", None) is not None:
+        nn.init.zeros_(module.bias)
+    return module
 
 
 def fan_in_init(module, variance_scale=1.0):
@@ -113,8 +134,9 @@ class Rotary(torch.nn.Module):
     def _rebuild_cache(self, max_seq_len: int | None):
         if max_seq_len is not None and max_seq_len > 0:
             self.max_seq_len = int(max_seq_len)
-            t = torch.arange(self.max_seq_len, device=self.inv_freq.device, dtype=self.inv_freq.dtype)
-            freqs = torch.einsum("i,j->ij", t, self.inv_freq)
+            # Always compute position angles in FP32 so positions > 256 never quantize in BF16.
+            t = torch.arange(self.max_seq_len, device=self.inv_freq.device, dtype=torch.float32)
+            freqs = torch.einsum("i,j->ij", t, self.inv_freq.float())
             emb = torch.cat((freqs, freqs), dim=-1)
             self.cos_cached = emb.cos()
             self.sin_cached = emb.sin()
@@ -352,7 +374,7 @@ class SelfAttention(nn.Module):
             self.w_go = None
             self.b_go = None
 
-        self.fc = tu.constant_init(nn.Linear(inner_v, hidden_size, bias=False), 0)
+        self.fc = constant_init(nn.Linear(inner_v, hidden_size, bias=False), 0)
         self.rotary = (
             Rotary(self.head_size, base=rope_base, max_seq_len=max_seq_len)
             if rotary
@@ -427,11 +449,11 @@ class MultiQuerySelfAttention(nn.Module):
         super().__init__()
         self.num_heads = num_heads
         self.head_size = head_size
-        self.qkv = tu.xavier(
+        self.qkv = xavier_init(
             nn.Linear(hidden_size, head_size * num_heads + 2 * head_size, bias=False)
         )
         self.norm = nn.LayerNorm(self.qkv.out_features)
-        self.fc = tu.constant_init(
+        self.fc = constant_init(
             nn.Linear(head_size * num_heads, hidden_size, bias=False), 0
         )
 
@@ -519,7 +541,7 @@ class TransformerBlock(nn.Module):
         self.feed_forward = nn.Sequential(
             fan_in_init(nn.Linear(hidden_size, 2 * eff_mlp_dim)),
             SwiGLU(),
-            tu.constant_init(nn.Linear(eff_mlp_dim, hidden_size, bias=False), 0),
+            constant_init(nn.Linear(eff_mlp_dim, hidden_size, bias=False), 0),
         )
 
     def forward(self, x, kv_cache=None, positions=None):
@@ -542,7 +564,7 @@ class TokenDict(nn.Module):
             nn.init.zeros_(self.unembed.weight)
             nn.init.zeros_(self.unembed.bias)
         else:
-            tu.xavier(self.unembed)
+            xavier_init(self.unembed)
 
     def forward(self, input_ids, latents, embed=True):
         if embed:
@@ -887,51 +909,469 @@ def transformer_from_checkpoint(checkpoint: dict) -> Transformer:
     raise ValueError(f"Cannot infer model architecture from checkpoint keys: {sorted(checkpoint.keys())}")
 
 
+def extract_model_config(model: Transformer) -> dict:
+    """Extract lossless constructor kwargs from a :class:`Transformer` instance."""
+    sa0 = model.transformer_blocks[0].sa
+    mlp_dim = int(model.transformer_blocks[0].feed_forward[2].in_features)
+    rope_base = float(sa0.rotary.base) if hasattr(sa0.rotary, "base") else 10000.0
+    cfg: dict = {
+        "hidden_size": int(model.token_embedding.hidden_size),
+        "num_layers": int(len(model.transformer_blocks)),
+        "num_heads": int(sa0.num_heads),
+        "head_size": int(sa0.head_size),
+        "mlp_dim": mlp_dim,
+        "rope_base": rope_base,
+        "dense_residual": bool(model.dense_residual),
+        "gate_mode": str(model.gate_mode),
+        "post_gate": str(model.post_gate),
+        "post_gate_mul": bool(model.post_gate_mul),
+        "post_gate_norm": bool(model.post_gate_norm),
+        "post_gate_act": str(model.post_gate_act),
+        "k_norm": bool(getattr(model, "k_norm", False)),
+        "zero_q_init": bool(getattr(model, "zero_q_init", False)),
+    }
+    if model.v_head_size is not None and model.v_head_size != sa0.head_size:
+        cfg["v_head_size"] = int(model.v_head_size)
+    if model.num_kv_heads is not None and model.num_kv_heads != sa0.num_heads:
+        cfg["num_kv_heads"] = int(model.num_kv_heads)
+    return cfg
+
+
+def _encode_bpe_metadata(bpe) -> str:
+    raw = bpe.to_json_str().encode("utf-8")
+    return base64.b64encode(gzip.compress(raw, compresslevel=6)).decode("ascii")
+
+
+def _decode_bpe_metadata(meta: dict[str, str]):
+    from papote.bpe import BPE
+
+    if "bpe_json_gz_b64" in meta and meta["bpe_json_gz_b64"]:
+        raw = gzip.decompress(base64.b64decode(meta["bpe_json_gz_b64"].encode("ascii"))).decode("utf-8")
+        return BPE.from_json_str(raw)
+    if "bpe_json" in meta and meta["bpe_json"]:
+        return BPE.from_json_str(meta["bpe_json"])
+    return None
+
+
+def _parse_safetensors_meta(raw_meta: dict[str, str]) -> dict:
+    """Convert flat string safetensors metadata into a Papote checkpoint dict."""
+    ckpt: dict = {}
+    if raw_meta.get("model_spec"):
+        ckpt["model_spec"] = raw_meta["model_spec"]
+    if raw_meta.get("vocab_size"):
+        ckpt["vocab_size"] = int(raw_meta["vocab_size"])
+    if raw_meta.get("context_size"):
+        ckpt["context_size"] = int(raw_meta["context_size"])
+    if raw_meta.get("k_norm") in ("true", "1", "True"):
+        ckpt["k_norm"] = True
+    elif raw_meta.get("k_norm") in ("false", "0", "False"):
+        ckpt["k_norm"] = False
+    if raw_meta.get("cfg"):
+        ckpt["cfg"] = json.loads(raw_meta["cfg"])
+    if raw_meta.get("meta"):
+        extra = json.loads(raw_meta["meta"])
+        if isinstance(extra, dict):
+            for k, v in extra.items():
+                if k not in ckpt:
+                    ckpt[k] = v
+    return ckpt
+
+
+def save_safetensors(
+    model: Transformer,
+    out_path: str | Path,
+    *,
+    bpe=None,
+    model_spec: str | None = None,
+    meta: dict | None = None,
+    dtype: torch.dtype | None = torch.bfloat16,
+) -> Path:
+    """Save a :class:`Transformer` (plus config and optional BPE) as a zero-pickle ``.safetensors`` file."""
+    from safetensors.torch import save_file
+
+    dst = Path(out_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tensors: dict[str, torch.Tensor] = {}
+    for k, v in model.state_dict().items():
+        clean_k = k.replace("_orig_mod.", "")
+        t = v.detach().cpu()
+        if clean_k.endswith(".inv_freq") and t.is_floating_point():
+            t = t.float()
+        elif dtype is not None and t.is_floating_point():
+            t = t.to(dtype)
+        tensors[clean_k] = t.contiguous().clone()
+
+    cfg = extract_model_config(model)
+    st_meta: dict[str, str] = {
+        "format": SAFETENSORS_FORMAT_VERSION,
+        "vocab_size": str(int(model.token_embedding.num_tokens)),
+        "context_size": str(int(model.context_size.item())),
+        "rotary": "true" if bool(model.rotary_flag.item()) else "false",
+        "k_norm": "true" if bool(getattr(model, "k_norm", False)) else "false",
+        "cfg": json.dumps(cfg, separators=(",", ":")),
+    }
+    if model_spec:
+        st_meta["model_spec"] = str(model_spec)
+    if meta:
+        serializable = {}
+        for mk, mv in meta.items():
+            try:
+                json.dumps(mv)
+                serializable[mk] = mv
+            except TypeError:
+                pass
+        if serializable:
+            st_meta["meta"] = json.dumps(serializable, separators=(",", ":"))
+    if bpe is not None:
+        st_meta["bpe_json_gz_b64"] = _encode_bpe_metadata(bpe)
+
+    tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}")
+    try:
+        save_file(tensors, str(tmp), metadata=st_meta)
+        os.replace(tmp, dst)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    return dst
+
+
+def peek_safetensors_metadata(path: str | Path) -> dict:
+    """Read architecture & parameter summary from a ``.safetensors`` header with ~0 RAM."""
+    from safetensors import safe_open
+
+    with safe_open(str(path), framework="pt", device="cpu") as f:
+        raw_meta = f.metadata() or {}
+        keys = list(f.keys())
+        total_params = 0
+        weight_dtype = None
+        for k in keys:
+            sl = f.get_slice(k)
+            shape = sl.get_shape()
+            n = 1
+            for dim in shape:
+                n *= int(dim)
+            if not (k in ("context_size", "rotary_flag", "k_norm_flag") or k.endswith(".inv_freq")):
+                total_params += n
+            if weight_dtype is None and k.endswith("token_embedding.token_embedding.weight"):
+                weight_dtype = str(sl.get_dtype()).lower()
+
+    parsed = _parse_safetensors_meta(raw_meta)
+    cfg = parsed.get("cfg") or {}
+    return {
+        "format": raw_meta.get("format", "safetensors"),
+        "model_spec": parsed.get("model_spec"),
+        "vocab_size": parsed.get("vocab_size"),
+        "context_size": parsed.get("context_size"),
+        "k_norm": parsed.get("k_norm"),
+        "cfg": cfg,
+        "has_bpe": bool(raw_meta.get("bpe_json_gz_b64") or raw_meta.get("bpe_json")),
+        "params_total": total_params,
+        "params_total_m": round(total_params / 1e6, 2) if total_params else None,
+        "dtype": weight_dtype,
+        "num_tensors": len(keys),
+        "stage": parsed.get("stage"),
+        "opt_step": parsed.get("opt_step"),
+        "tokens": parsed.get("tokens"),
+    }
+
+
+def _resolve_default_bpe(bpe_path=None):
+    from papote.bpe import BPE
+
+    if bpe_path is not None:
+        return BPE.load(str(bpe_path))
+    resolved = resolve_asset("bpe")
+    if resolved is not None:
+        return BPE.load(str(resolved))
+    if DEFAULT_BPE_PATH.is_file():
+        return BPE.load(str(DEFAULT_BPE_PATH))
+    return None
+
+
+def _load_safetensors_checkpoint(
+    path: str | Path,
+    *,
+    bpe_path=None,
+    device=None,
+    dtype: torch.dtype | None = torch.float32,
+    return_ckpt: bool = False,
+):
+    from safetensors import safe_open
+
+    with safe_open(str(path), framework="pt", device="cpu") as f:
+        raw_meta = f.metadata() or {}
+        checkpoint = _parse_safetensors_meta(raw_meta)
+        keys = list(f.keys())
+
+        # Infer missing vocab/mlp_dim/context/k_norm directly from tensor slices when absent in metadata
+        if "vocab_size" not in checkpoint:
+            emb_k = next((k for k in keys if k.endswith("token_embedding.token_embedding.weight")), None)
+            if emb_k is not None:
+                checkpoint["vocab_size"] = int(f.get_slice(emb_k).get_shape()[0])
+        if "context_size" not in checkpoint and "context_size" in keys:
+            checkpoint["context_size"] = int(f.get_tensor("context_size").item())
+        if "k_norm" not in checkpoint:
+            if "k_norm_flag" in keys:
+                checkpoint["k_norm"] = bool(f.get_tensor("k_norm_flag").item())
+            else:
+                checkpoint["k_norm"] = False
+        rotary = raw_meta.get("rotary", "true").lower() not in ("false", "0")
+        if "rotary_flag" in keys:
+            rotary = bool(f.get_tensor("rotary_flag").item())
+
+        ff_k = next((k for k in keys if k.endswith(".feed_forward.2.weight")), None)
+        extra: dict = {"k_norm": bool(checkpoint.get("k_norm", False))}
+        if ff_k is not None:
+            ff_shape = f.get_slice(ff_k).get_shape()
+            if len(ff_shape) == 2:
+                extra["mlp_dim"] = int(ff_shape[1])
+        if isinstance(checkpoint.get("cfg"), dict) and "rope_base" in checkpoint["cfg"]:
+            extra["rope_base"] = float(checkpoint["cfg"]["rope_base"])
+
+        bpe = None
+        if bpe_path is not None:
+            bpe = _resolve_default_bpe(bpe_path)
+        else:
+            bpe = _decode_bpe_metadata(raw_meta) or _resolve_default_bpe(None)
+        if bpe is None:
+            raise ValueError(
+                "Safetensors checkpoint has no embedded BPE and default 'general_16k_bpe.json' is not installed. "
+                "Re-export with embedded BPE or upload general_16k_bpe.json in the Weights & Assets Manager."
+            )
+
+        vocab_size = int(checkpoint["vocab_size"])
+        context_len = int(checkpoint.get("context_size", 512))
+        model_name = checkpoint.get("model_type") or checkpoint.get("model_spec")
+        with torch.device("meta"):
+            if model_name is not None and model_name in list_models():
+                model = make_transformer(model_name, vocab_size, context_len, rotary=rotary, **extra)
+            elif isinstance(checkpoint.get("cfg"), dict):
+                cfg = {**checkpoint["cfg"], **extra}
+                model = Transformer(vocab_size, context_size=context_len, rotary=rotary, **cfg)
+            else:
+                raise ValueError(
+                    "Cannot infer Papote model architecture from safetensors metadata "
+                    "(missing 'model_spec' and 'cfg')."
+                )
+
+        cast_state: dict[str, torch.Tensor] = {}
+        for k in keys:
+            v = f.get_tensor(k)
+            if k.endswith(".inv_freq") and v.is_floating_point():
+                cast_state[k] = v.float() if v.dtype != torch.float32 else v
+            elif dtype is not None and v.is_floating_point() and v.dtype != dtype:
+                cast_state[k] = v.to(dtype)
+            else:
+                cast_state[k] = v
+        if getattr(model, "k_norm", False) and "k_norm_flag" not in cast_state:
+            cast_state["k_norm_flag"] = torch.tensor(True)
+        model.load_state_dict(cast_state, strict=True, assign=True)
+        del cast_state
+
+    if device is None:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        device = torch.device(device)
+    if device.type != "cpu":
+        model = model.to(device)
+    model = model.eval()
+    if return_ckpt:
+        return model, bpe, checkpoint
+    return model, bpe
+
+
+def validate_checkpoint_file(path: str | Path, *, allow_pickle: bool = False) -> dict:
+    """Validate a candidate checkpoint file safely without instantiating model weights in RAM."""
+    p = Path(path)
+    low = p.name.lower()
+    if low.endswith(".safetensors"):
+        from safetensors import safe_open
+
+        meta = peek_safetensors_metadata(p)
+        with safe_open(str(p), framework="pt", device="cpu") as f:
+            raw_meta = f.metadata() or {}
+            keys = set(f.keys())
+            emb_k = next((k for k in keys if k.endswith("token_embedding.token_embedding.weight")), None)
+            if emb_k is None:
+                raise ValueError("Invalid Papote safetensors file: missing token_embedding weights.")
+            vocab_size = int(meta.get("vocab_size") or f.get_slice(emb_k).get_shape()[0])
+            context_len = int(meta.get("context_size") or (int(f.get_tensor("context_size").item()) if "context_size" in keys else 512))
+            rotary = raw_meta.get("rotary", "true").lower() not in ("false", "0")
+            ff_k = next((k for k in keys if k.endswith(".feed_forward.2.weight")), None)
+            extra = {"k_norm": bool(meta.get("k_norm", False))}
+            if ff_k is not None:
+                extra["mlp_dim"] = int(f.get_slice(ff_k).get_shape()[1])
+            model_name = meta.get("model_spec")
+            with torch.device("meta"):
+                if model_name and model_name in list_models():
+                    m_meta = make_transformer(model_name, vocab_size, context_len, rotary=rotary, **extra)
+                elif isinstance(meta.get("cfg"), dict) and meta["cfg"]:
+                    m_meta = Transformer(vocab_size, context_size=context_len, rotary=rotary, **{**meta["cfg"], **extra})
+                else:
+                    raise ValueError("Safetensors metadata must include 'model_spec' or 'cfg'.")
+            expected_keys = set(m_meta.state_dict().keys())
+            missing = expected_keys - keys - ({"k_norm_flag"} if getattr(m_meta, "k_norm", False) else set())
+            if missing:
+                raise ValueError(f"Safetensors file is missing {len(missing)} required tensors (e.g. {sorted(missing)[:3]}).")
+        return {**meta, "format": "safetensors", "valid": True}
+
+    if not (low.endswith(".pt") or low.endswith(".pth")):
+        raise ValueError("Unsupported file extension. Upload a .safetensors or .pt checkpoint.")
+    if low.endswith(".pth") and not allow_pickle:
+        raise ValueError(
+            "Legacy pickled .pth checkpoints are disabled for security. "
+            "Export to .safetensors with scripts/export_safetensors.py first."
+        )
+
+    try:
+        try:
+            ck = torch.load(p, map_location="cpu", weights_only=True, mmap=True)
+        except (RuntimeError, ValueError, TypeError):
+            ck = torch.load(p, map_location="cpu", weights_only=True)
+    except Exception as exc:
+        if not allow_pickle:
+            raise ValueError(
+                "Checkpoint requires unsafe pickle deserialization (disabled on this server). "
+                "Convert it to self-contained .safetensors via scripts/export_safetensors.py."
+            ) from exc
+        ck = torch.load(p, map_location="cpu", weights_only=False)
+
+    if not isinstance(ck, dict) or ("state_dict" not in ck and "model" not in ck):
+        raise ValueError("Invalid PyTorch checkpoint: expected a dict with 'state_dict' or 'model'.")
+    with torch.device("meta"):
+        m_meta = transformer_from_checkpoint(ck)
+    tot_p = int(sum(param.numel() for param in m_meta.parameters()))
+    has_bpe = "bpe" in ck
+    spec = ck.get("model_spec") or ck.get("model_type") or "custom"
+    ctx = int(ck.get("context_size", int(m_meta.context_size.item())))
+    del ck, m_meta
+    return {
+        "format": "pth" if low.endswith(".pth") else "pt",
+        "model_spec": spec,
+        "context_size": ctx,
+        "has_bpe": has_bpe,
+        "params_total_m": round(tot_p / 1e6, 2),
+        "valid": True,
+    }
+
+
+def convert_checkpoint_to_safetensors(
+    src_path: str | Path,
+    dst_path: str | Path,
+    *,
+    bpe_path: str | Path | None = None,
+    dtype: torch.dtype | None = torch.bfloat16,
+    allow_pickle: bool = True,
+) -> dict:
+    """Convert any Papote ``.pt`` / ``.pth`` checkpoint to a self-contained ``.safetensors`` file."""
+    model, bpe, ck = load_checkpoint(
+        str(src_path),
+        bpe_path=bpe_path,
+        device="cpu",
+        dtype=dtype,
+        return_ckpt=True,
+        allow_pickle=allow_pickle,
+    )
+    meta = {
+        k: ck[k]
+        for k in ("opt_step", "tokens", "stage", "eval512", "eval2048", "floor_frac", "start_frac", "total_steps")
+        if isinstance(ck, dict) and k in ck
+    }
+    model_spec = ck.get("model_spec") or ck.get("model_type") if isinstance(ck, dict) else None
+    out = save_safetensors(model, dst_path, bpe=bpe, model_spec=model_spec, meta=meta, dtype=dtype)
+    del model, ck
+    return peek_safetensors_metadata(out)
+
+
 def load_checkpoint(
     path,
     bpe_path=None,
     device=None,
     dtype: torch.dtype | None = torch.float32,
     return_ckpt: bool = False,
+    allow_pickle: bool = True,
 ):
-    """Load any Papote checkpoint (``.pth`` or compact ``_bf16.pt``) and return ``(model, bpe)``.
+    """Load any Papote checkpoint (``.safetensors``, ``.pt``, or ``.pth``) and return ``(model, bpe)``.
 
-    Handles PyTorch 2.6+ ``weights_only=False``, compiled (``_orig_mod.``) and uncompiled
-    state dicts, RoPE context/base restoration, legacy vs ``k_norm`` Santa compatibility,
-    and automatic BPE fallback to ``benchmarks/assets/general_16k_bpe.json`` when a compact
-    checkpoint omits ``"bpe"``.
+    Uses zero-pickle ``safetensors`` mmap when loading ``.safetensors`` files, and
+    ``weights_only=True`` + ``mmap=True`` + ``torch.device('meta')`` + ``assign=True``
+    for PyTorch checkpoints (falling back to ``weights_only=False`` only when
+    ``allow_pickle=True``).
     """
+    p = Path(path)
+    if p.name.lower().endswith(".safetensors"):
+        return _load_safetensors_checkpoint(
+            p, bpe_path=bpe_path, device=device, dtype=dtype, return_ckpt=return_ckpt
+        )
+
     import __main__
     from papote.bpe import BPE
+    from papote.utils import LogCtxLoss
 
     if not hasattr(__main__, "LogCtxLoss"):
-        from papote.train import LogCtxLoss
-
         __main__.LogCtxLoss = LogCtxLoss
 
-    checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+    checkpoint = None
+    try:
+        try:
+            checkpoint = torch.load(p, map_location="cpu", weights_only=True, mmap=True)
+        except (RuntimeError, ValueError, TypeError):
+            checkpoint = torch.load(p, map_location="cpu", weights_only=True)
+    except Exception as exc:
+        if not allow_pickle:
+            raise ValueError(
+                f"Refusing to unpickle '{p.name}' because pickle loading is disabled. "
+                "Convert to .safetensors or weights-only .pt."
+            ) from exc
+        try:
+            checkpoint = torch.load(p, map_location="cpu", weights_only=False, mmap=True)
+        except (RuntimeError, ValueError, TypeError):
+            checkpoint = torch.load(p, map_location="cpu", weights_only=False)
+
     if bpe_path is not None:
         bpe = BPE.load(str(bpe_path))
     elif "bpe" in checkpoint:
         bpe = BPE()
         bpe.load_state_dict(checkpoint["bpe"])
-    elif DEFAULT_BPE_PATH.is_file():
-        bpe = BPE.load(str(DEFAULT_BPE_PATH))
     else:
-        raise ValueError("Checkpoint has no embedded 'bpe'; pass bpe_path explicitly.")
+        bpe = _resolve_default_bpe(None)
+        if bpe is None:
+            raise ValueError(
+                "Checkpoint has no embedded 'bpe' and 'general_16k_bpe.json' is not installed. "
+                "Upload general_16k_bpe.json in the Weights & Assets Manager or convert the checkpoint to .safetensors."
+            )
 
-    model = transformer_from_checkpoint(checkpoint)
+    with torch.device("meta"):
+        model = transformer_from_checkpoint(checkpoint)
     state = _extract_state_dict(checkpoint)
     if getattr(model, "k_norm", False) and "k_norm_flag" not in state:
         state["k_norm_flag"] = torch.tensor(True)
-    if dtype is not None:
-        state = {k: (v.to(dtype) if v.is_floating_point() else v) for k, v in state.items()}
-    model.load_state_dict(state, strict=True)
+
+    cast_state = {}
+    for k, v in state.items():
+        if k.endswith(".inv_freq") and v.is_floating_point():
+            # Always keep RoPE inv_freq in FP32 so long-context frequencies stay exact.
+            cast_state[k] = v.float() if v.dtype != torch.float32 else v
+        elif dtype is not None and v.is_floating_point() and v.dtype != dtype:
+            cast_state[k] = v.to(dtype)
+        else:
+            cast_state[k] = v
+    model.load_state_dict(cast_state, strict=True, assign=True)
+    del state, cast_state
+
     if device is None:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = model.to(device).eval()
+    else:
+        device = torch.device(device)
+    if device.type != "cpu":
+        model = model.to(device)
+    model = model.eval()
     if return_ckpt:
         return model, bpe, checkpoint
+    del checkpoint
     return model, bpe
 
 

@@ -39,6 +39,7 @@ import torch.nn.functional as F
 
 from papote.bpe import BPE
 from papote.model import load_checkpoint
+from papote.paths import resolve_asset
 
 ASSETS_DIR = Path("benchmarks/assets")
 DEFAULT_BPE = ASSETS_DIR / "general_16k_bpe.json"
@@ -55,12 +56,28 @@ def load_reference_scores(path: Path = DEFAULT_REFS) -> list[dict]:
     return json.loads(path.read_text(encoding="utf-8")).get("models", [])
 
 
+def load_eval_split(split: str = "ev512", path: Path | None = None) -> dict[str, torch.Tensor]:
+    """Load a single balanced eval split (``ev512`` or ``ev2048``) safely."""
+    key = "ev2048" if split == "ev2048" else "ev512"
+    target = Path(path) if path is not None else resolve_asset(key)
+    if target is None or not target.is_file():
+        fname = "eval2048_balanced.pt" if key == "ev2048" else "eval512_balanced.pt"
+        raise FileNotFoundError(
+            f"Eval asset '{fname}' is not installed. Upload it in the Weights & Assets Manager "
+            f"or place it under benchmarks/assets/{fname}."
+        )
+    try:
+        return torch.load(target, map_location="cpu", weights_only=True)
+    except Exception:
+        return torch.load(target, map_location="cpu", weights_only=False)
+
+
 def load_eval_sets(
-    ev512_path: Path = DEFAULT_EV512,
-    ev2048_path: Path = DEFAULT_EV2048,
+    ev512_path: Path | None = None,
+    ev2048_path: Path | None = None,
 ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
-    ev512 = torch.load(ev512_path, map_location="cpu", weights_only=False)
-    ev2048 = torch.load(ev2048_path, map_location="cpu", weights_only=False)
+    ev512 = load_eval_split("ev512", ev512_path)
+    ev2048 = load_eval_split("ev2048", ev2048_path)
     return ev512, ev2048
 
 

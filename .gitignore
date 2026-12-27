@@ -8,13 +8,13 @@ __pycache__/
 build/
 dist/
 
-# Training runs, shards, and model weights
+# Training runs, shards, benchmark binary assets, and model weights
 generated/
 model_*/
 !model_specs/
+benchmarks/assets/
 *.pth
 *.pt
-!benchmarks/assets/*.pt
 *.u16
 *.bin
 *.safetensors

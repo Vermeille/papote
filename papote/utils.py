@@ -42,3 +42,26 @@ class OptionsBase:
         print(ty, args)
         print(f"{cmd} = {ty(args[0])}")
         setattr(self, cmd, ty(args[0]))
+
+
+class LogCtxLoss:
+    """Lightweight per-position loss wrapper (kept dependency-free for legacy .pth unpickling)."""
+
+    def __init__(self, loss):
+        self.loss = loss
+
+    def to_trackio(self):
+        import torch
+        import trackio
+
+        values = torch.as_tensor(self.loss).detach().cpu().tolist()
+        return trackio.Table(
+            columns=["position", "value"],
+            data=[[position, value] for position, value in enumerate(values)],
+        )
+
+    def __pickle__(self):
+        return self.loss
+
+    def __unpickle__(self, loss):
+        self.loss = loss

@@ -23,10 +23,8 @@ import torch.nn.functional as F
 from papote.bpe import BPE
 from papote.data_utils import NFKC
 from papote.eval import (
-    DEFAULT_EV512,
-    DEFAULT_EV2048,
     eval_papote_calibration,
-    load_eval_sets,
+    load_eval_split,
     load_reference_scores,
 )
 from papote.mech import (
@@ -36,13 +34,21 @@ from papote.mech import (
     analyze_rope_phantom,
     forward_decomposed,
 )
-from papote.model import Transformer, load_checkpoint
+from papote.model import Transformer, load_checkpoint, peek_safetensors_metadata
+from papote.paths import weights_dir as get_weights_dir
 from papote.probe import (
+    CHAR_AXES_ORDER,
+    CHAR_AXIS_SHORT,
+    CHAR_PAIRS,
+    CHAR_STAGES,
+    DIALOGUE_SCENES,
     MINIMAL_PAIRS,
     PROBE_SUITES,
     VIBE_PROMPTS,
+    analyze_dialogue_rollout,
     generate_continuation,
     load_french_lexicon,
+    run_char_pairs,
     run_minimal_pairs,
     text_metrics,
 )
@@ -110,27 +116,39 @@ DLA_PRESETS: list[dict[str, str]] = [
 ]
 
 
-def discover_checkpoints(root: Path | str = ".") -> list[dict]:
-    """Find loadable Papote checkpoints under ``generated/`` and ``model_*/``."""
-    base = Path(root)
+def discover_checkpoints(
+    root: Path | str = ".",
+    *,
+    managed_dir: Path | None = None,
+    include_local_dirs: bool = True,
+) -> list[dict]:
+    """Find loadable Papote checkpoints (``.safetensors``, ``.pt``, ``.pth``)."""
+    base = Path(root).resolve()
+    mdir = (managed_dir if managed_dir is not None else get_weights_dir()).resolve()
+
+    search_roots: list[Path] = []
+    if mdir.is_dir():
+        search_roots.append(mdir)
+    if include_local_dirs:
+        for cand in [base / "generated"] + sorted(base.glob("model_*")):
+            if cand.is_dir() and cand.resolve() not in [r.resolve() for r in search_roots]:
+                search_roots.append(cand)
+
     found: list[Path] = []
-    search_roots = [base / "generated"] + sorted(base.glob("model_*"))
     for sr in search_roots:
-        if not sr.is_dir():
-            continue
-        for pat in ("*.pt", "*.pth"):
+        for pat in ("*.safetensors", "*.pt", "*.pth"):
             for p in sr.rglob(pat):
                 if not p.is_file():
                     continue
-                # Skip eval tensors & temporary files
                 low = p.name.lower()
-                if "eval" in low or low.endswith(".tmp"):
+                if p.name.startswith(".") or "eval" in low or low.endswith(".tmp"):
                     continue
                 found.append(p)
 
-    # Sort with champion / endSWA4 / final checkpoints first, then mtime descending
+    # Sort with safetensors / champion / endSWA4 / final checkpoints first, then mtime descending
     def _rank(p: Path):
         n = p.name.lower()
+        managed_prio = 1 if p.resolve().is_relative_to(mdir) else 0
         prio = 0
         if "endswa" in n:
             prio = 4
@@ -140,26 +158,45 @@ def discover_checkpoints(root: Path | str = ".") -> list[dict]:
             prio = 2
         elif "resume" in n:
             prio = -1
-        return (prio, p.stat().st_mtime)
+        fmt_prio = 1 if n.endswith(".safetensors") else 0
+        return (managed_prio, prio, fmt_prio, p.stat().st_mtime)
 
     found.sort(key=_rank, reverse=True)
     out = []
-    seen = set()
+    seen_real: set[Path] = set()
     for p in found:
-        rel = str(p.relative_to(base)) if p.is_relative_to(base) else str(p)
-        if rel in seen:
+        rp = p.resolve()
+        if rp in seen_real:
             continue
-        seen.add(rel)
+        seen_real.add(rp)
+        is_managed = rp.is_relative_to(mdir)
+        rel = str(rp.relative_to(base)) if rp.is_relative_to(base) else str(rp)
         st = p.stat()
-        out.append(
-            {
-                "path": rel,
-                "name": p.name,
-                "size_mb": round(st.st_size / (1024 * 1024), 1),
-                "is_bf16": "_bf16" in p.name.lower(),
-                "is_resume": "resume" in p.name.lower() or "full" in p.name.lower(),
-            }
-        )
+        low = p.name.lower()
+        fmt = "safetensors" if low.endswith(".safetensors") else ("pth" if low.endswith(".pth") else "pt")
+        item: dict = {
+            "path": rel,
+            "name": p.name,
+            "format": fmt,
+            "managed": is_managed,
+            "size_mb": round(st.st_size / (1024 * 1024), 1),
+            "mtime": round(st.st_mtime, 1),
+            "is_bf16": "_bf16" in low,
+            "is_resume": "resume" in low or "full" in low,
+        }
+        if fmt == "safetensors":
+            try:
+                meta = peek_safetensors_metadata(rp)
+                item["model_spec"] = meta.get("model_spec")
+                item["params_total_m"] = meta.get("params_total_m")
+                item["context_size"] = meta.get("context_size")
+                item["has_bpe"] = meta.get("has_bpe")
+                item["dtype"] = meta.get("dtype")
+                if meta.get("dtype") in ("bf16", "bfloat16"):
+                    item["is_bf16"] = True
+            except Exception:
+                pass
+        out.append(item)
     return out
 
 
@@ -862,11 +899,33 @@ def dense_routing_matrix(model: Transformer) -> dict | None:
 
 
 def probes_catalog() -> dict:
-    """Return full metadata catalog for Soul Probes v2 (40 pairs, 60 open, 8 vibe)."""
+    """Return full metadata catalog for Soul Probes v2 (40 pairs, 80 char/turn pairs, 60 open, 8 vibe, 8 dialogues)."""
+    axis_to_stage = {ax: st for st, axes in CHAR_STAGES.items() for ax in axes}
     return {
         "minimal_pairs": [
             {"idx": i, "axis": ax, "label": lbl, "prompt": pr, "goods": g, "bads": b}
             for i, (ax, lbl, pr, g, b) in enumerate(MINIMAL_PAIRS)
+        ],
+        "char_pairs": [
+            {
+                "idx": i,
+                "axis": p.axis,
+                "axis_short": CHAR_AXIS_SHORT[p.axis],
+                "stage": axis_to_stage[p.axis],
+                "label": p.label,
+                "same_gender": p.same_gender,
+                "prompt_a": p.prompt_a,
+                "prompt_b": p.prompt_b,
+                "cand_a": p.cand_a,
+                "cand_b": p.cand_b,
+            }
+            for i, p in enumerate(CHAR_PAIRS)
+        ],
+        "char_axes_order": list(CHAR_AXES_ORDER),
+        "char_stages": {st: list(axes) for st, axes in CHAR_STAGES.items()},
+        "dialogue_scenes": [
+            {"idx": i, "tag": sc.tag, "char_a": sc.char_a, "char_b": sc.char_b, "prompt": sc.prompt}
+            for i, sc in enumerate(DIALOGUE_SCENES)
         ],
         "open_suites": {
             suite: [{"idx": i, "label": lbl, "prompt": pr} for i, (lbl, pr) in enumerate(items)]
@@ -969,6 +1028,53 @@ def run_vibe_subset(
     }
 
 
+def run_dialogue_subset(
+    model: Transformer,
+    bpe: BPE,
+    indices: list[int] | None = None,
+    *,
+    max_new_tokens: int = 160,
+    temperature: float = 0.75,
+    top_p: float = 0.90,
+    seed: int = 5100,
+) -> dict:
+    """Run selected (or all 8) 2-character ``Nom :`` multi-turn dialogue rollouts."""
+    lex = load_french_lexicon()
+    chosen = list(range(len(DIALOGUE_SCENES))) if not indices else [i for i in indices if 0 <= i < len(DIALOGUE_SCENES)]
+    scenes = []
+    for i in chosen:
+        sc = DIALOGUE_SCENES[i]
+        cont, gids = generate_continuation(
+            model,
+            bpe,
+            sc.prompt,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            seed=seed + i,
+            return_ids=True,
+        )
+        met = analyze_dialogue_rollout(sc, cont, gids, lex)
+        scenes.append({"idx": i, "prompt": sc.prompt, "continuation": cont, **met})
+
+    tot_self = sum(r["vocative_self"] for r in scenes)
+    tot_other = sum(r["vocative_other"] for r in scenes)
+    return {
+        "scenes": scenes,
+        "summary": {
+            "n_scenes": len(scenes),
+            "mean_gen_turns": round(float(np.mean([r["n_gen_turns"] for r in scenes])), 2) if scenes else 0.0,
+            "mean_alt_rate_pct": round(float(np.mean([r["alt_rate_pct"] for r in scenes])), 1) if scenes else 0.0,
+            "mean_cast_fidelity_pct": round(float(np.mean([r["cast_fidelity_pct"] for r in scenes])), 1) if scenes else 0.0,
+            "mean_clean_alt_pct": round(float(np.mean([r["clean_alt_pct"] for r in scenes])), 1) if scenes else 0.0,
+            "vocative_self_total": tot_self,
+            "vocative_other_total": tot_other,
+            "mean_rep4_pct": round(float(np.mean([r["rep4_pct"] for r in scenes])), 2) if scenes else 0.0,
+            "mean_nw4_pct": round(float(np.mean([r["nw4_pct"] for r in scenes])), 2) if scenes else 0.0,
+        },
+    }
+
+
 def run_eval_split(
     model: Transformer,
     bpe: BPE,
@@ -977,8 +1083,7 @@ def run_eval_split(
     batch_size: int = 8,
 ) -> dict:
     """Run canonical ``ev512`` or ``ev2048`` BPB + calibration evaluation."""
-    ev512, ev2048 = load_eval_sets(DEFAULT_EV512, DEFAULT_EV2048)
-    data = ev512 if split == "ev512" else ev2048
+    data = load_eval_split(split)
     device = next(model.parameters()).device
     res = eval_papote_calibration(model, data, bpe, device, batch_size=batch_size)
     # Trim bulky per-chunk arrays for fast JSON UI rendering
@@ -994,7 +1099,7 @@ def run_mech_on_eval(
     batch_size: int = 4,
 ) -> dict:
     """Run ``norms`` or ``rope`` mechanistic diagnostics on locked ``ev512`` clean3 chunks."""
-    ev512, _ = load_eval_sets(DEFAULT_EV512, DEFAULT_EV2048)
+    ev512 = load_eval_split("ev512")
     clean_parts = [ev512[s] for s in sorted(ev512.keys()) if s != "epub_fantasy"]
     chunks = torch.cat(clean_parts, dim=0)
     device = next(model.parameters()).device

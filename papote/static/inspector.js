@@ -20,11 +20,19 @@ const APP = {
   galleryLayerFilter: "All",
   pairsData: null,
   pairsAxisFilter: null,
+  charData: null,
+  charAxisFilter: null,
   activeOpenSuite: "psychology_depth",
   openResults: {},
   vibeResults: null,
+  dialogueResults: null,
   liveEval: null,
   gatesLoaded: false,
+  runtimeSyncedAt: 0,
+  uploadXhr: null,
+  pendingDeleteName: null,
+  renamingName: null,
+  pendingAssetKey: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -144,7 +152,12 @@ function initTabs() {
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));
   });
   document.addEventListener("keydown", (e) => {
-    if (e.target.tagName === "TEXTAREA" || e.target.tagName === "INPUT") return;
+    if (e.target.tagName === "TEXTAREA" || e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
+    if (e.key === "w" || e.key === "W") {
+      if ($("weights-drawer")?.classList.contains("open")) closeWeightsDrawer();
+      else openWeightsDrawer();
+      return;
+    }
     const map = { "1": "gen", "2": "attn", "3": "dla", "4": "probes", "5": "anatomy" };
     if (map[e.key]) switchTab(map[e.key]);
   });
@@ -154,12 +167,65 @@ function initTabs() {
 // STATUS & CHECKPOINT SWITCHING
 // =========================================================================
 
-function renderModelPills(m) {
+function fmtDuration(sec) {
+  if (sec == null || !isFinite(sec)) return "—";
+  const s = Math.max(0, Math.round(sec));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  if (m >= 60) {
+    const h = Math.floor(m / 60);
+    return `${h}h ${String(m % 60).padStart(2, "0")}m`;
+  }
+  return m > 0 ? `${m}m ${String(r).padStart(2, "0")}s` : `${r}s`;
+}
+
+function fmtDateShort(mtime) {
+  if (!mtime) return "";
+  try {
+    return new Date(mtime * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  } catch {
+    return "";
+  }
+}
+
+function currentIdleCountdown(mem) {
+  if (!mem || mem.state !== "loaded" || !mem.idle_timeout_s) return null;
+  if (mem.active_ops > 0) return mem.idle_timeout_s;
+  const elapsed = (Date.now() - (APP.runtimeSyncedAt || Date.now())) / 1000;
+  const base = mem.seconds_until_unload != null ? mem.seconds_until_unload : mem.idle_timeout_s;
+  return Math.max(0, Math.round(base - elapsed));
+}
+
+function setRuntimeStateClass(el, state) {
+  if (!el) return;
+  el.classList.remove("state-loaded", "state-sleeping", "state-waking", "state-empty");
+  el.classList.add(`state-${state || "empty"}`);
+}
+
+function maybeNotifyWake() {
+  const st = APP.status;
+  if (st?.memory?.state === "sleeping") {
+    setRuntimeStateClass($("brand-dot"), "waking");
+    setRuntimeStateClass($("runtime-pill"), "waking");
+    const name = st.model?.standby_ckpt_name || "model";
+    toast(`Waking ${name} from sleep...`);
+  }
+}
+
+function renderModelPills(m, mem = null) {
   const el = $("model-pills");
   const mobLbl = $("mobile-model-lbl");
   if (!m || !m.loaded) {
-    el.innerHTML = `<span class="pill pill-warn">No checkpoint loaded</span>`;
-    if (mobLbl) mobLbl.textContent = "Load Model";
+    if (m?.sleeping && m?.standby_ckpt_name) {
+      el.innerHTML = `
+        <span class="pill" style="border-color:var(--violet);color:var(--violet)">☾ Standby · ${esc(m.standby_ckpt_name)}</span>
+        <span class="pill pill-muted">0 MB weights · auto-wakes</span>
+      `;
+      if (mobLbl) mobLbl.textContent = `☾ ${m.standby_ckpt_name.slice(0, 14)}`;
+    } else {
+      el.innerHTML = `<span class="pill pill-warn">No checkpoint loaded</span>`;
+      if (mobLbl) mobLbl.textContent = "Load Model";
+    }
     return;
   }
   if (mobLbl) mobLbl.textContent = `${m.model_spec} · ${m.params_total_m}M`;
@@ -170,13 +236,577 @@ function renderModelPills(m) {
     m.dense_residual ? "Dense" : null,
   ].filter(Boolean).join("+") || "Plain";
   const vram = m.vram ? ` · ${Math.round(m.vram.allocated_mb)}/${Math.round(m.vram.total_mb)} MB` : "";
+  const dtTag = m.dtype === "bfloat16" ? " · bf16" : "";
   el.innerHTML = `
     <span class="pill pill-accent">${esc(m.model_spec)}</span>
     <span class="pill">${m.params_total_m}M <span class="muted">(${m.params_backbone_m}M bb)</span></span>
     <span class="pill">D=${m.hidden_size} L=${m.num_layers} H=${m.num_heads}</span>
     <span class="pill">${esc(feats)}</span>
-    <span class="pill">${esc(m.device.toUpperCase())}${esc(vram)}</span>
+    <span class="pill">${esc(m.device.toUpperCase())}${esc(dtTag)}${esc(vram)}</span>
   `;
+}
+
+function renderRuntimeIndicators() {
+  const st = APP.status;
+  if (!st) return;
+  const mem = st.memory || {};
+  const state = mem.state || (st.model?.loaded ? "loaded" : "empty");
+  const rss = mem.rss_mb != null ? `${Math.round(mem.rss_mb)} MB` : "—";
+  const left = currentIdleCountdown(mem);
+
+  setRuntimeStateClass($("brand-dot"), state);
+  setRuntimeStateClass($("runtime-pill"), state);
+
+  const pillTxt = $("runtime-pill-text");
+  if (pillTxt) {
+    if (state === "loaded") {
+      const cd = mem.active_ops > 0 ? " · busy" : left != null ? ` · ☾ ${fmtDuration(left)}` : "";
+      pillTxt.textContent = `${rss}${cd}`;
+    } else if (state === "sleeping") {
+      pillTxt.textContent = `☾ Sleep · ${rss}`;
+    } else if (state === "waking") {
+      pillTxt.textContent = `Waking...`;
+    } else {
+      pillTxt.textContent = `${rss} · idle`;
+    }
+  }
+
+  // Quick sleep icon button in topbar
+  const canAdmin = !st.auth?.required || st.auth?.unlocked;
+  $("btn-quick-sleep")?.classList.toggle("hidden", !(state === "loaded" && canAdmin));
+
+  // Drawer memory & idle widgets
+  const statePill = $("wm-state-pill");
+  if (statePill) {
+    const labels = {
+      loaded: ["LOADED", "pill-good"],
+      sleeping: ["SLEEPING", "pill-accent"],
+      waking: ["WAKING...", "pill-warn"],
+      empty: ["NO WEIGHTS", "pill-muted"],
+    };
+    const [lbl, cls] = labels[state] || labels.empty;
+    statePill.textContent = lbl;
+    statePill.className = `pill ${cls}`;
+  }
+
+  const denom = mem.limit_mb || mem.host_total_mb || 2048;
+  const pct = Math.max(2, Math.min(100, ((mem.rss_mb || 0) / denom) * 100));
+  const ramFill = $("wm-ram-fill");
+  if (ramFill) {
+    ramFill.style.width = `${pct.toFixed(1)}%`;
+    ramFill.classList.toggle("warn", pct >= 80);
+  }
+  const ramSum = $("wm-ram-summary");
+  if (ramSum) {
+    ramSum.textContent = mem.limit_mb
+      ? `${rss} / ${Math.round(mem.limit_mb)} MB limit`
+      : `${rss} RSS`;
+  }
+  const ramMeta = $("wm-ram-meta");
+  if (ramMeta) {
+    const parts = [];
+    if (mem.peak_rss_mb) parts.push(`Peak ${Math.round(mem.peak_rss_mb)} MB`);
+    if (mem.host_avail_mb != null) parts.push(`Host avail ${(mem.host_avail_mb / 1024).toFixed(1)} GB`);
+    if (st.model?.loaded) parts.push(`Active: ${st.model.ckpt_name} (${st.model.dtype})`);
+    else if (st.model?.sleeping) parts.push(`Standby: ${st.model.standby_ckpt_name}`);
+    ramMeta.innerHTML = parts.map((p) => `<span>${esc(p)}</span>`).join("");
+  }
+
+  const idleTxt = $("wm-idle-text");
+  const idleFill = $("wm-idle-fill");
+  const sleepBtn = $("btn-wm-sleep");
+  if (sleepBtn) {
+    sleepBtn.disabled = state !== "loaded" || !canAdmin;
+    sleepBtn.title = !canAdmin ? "Unlock admin access to unload manually" : "Unload weights from RAM now";
+  }
+  if (idleTxt && idleFill) {
+    if (state === "loaded") {
+      if (!mem.idle_timeout_s) {
+        idleTxt.textContent = "Auto-sleep disabled — weights stay resident in RAM.";
+        idleFill.style.width = "100%";
+      } else if (mem.active_ops > 0) {
+        idleTxt.textContent = "Busy running inference — idle timer paused.";
+        idleFill.style.width = "100%";
+      } else {
+        const frac = Math.max(0, Math.min(100, ((left ?? 0) / mem.idle_timeout_s) * 100));
+        idleTxt.textContent = `Auto-unloads in ${fmtDuration(left)} (frees model RAM).`;
+        idleFill.style.width = `${frac.toFixed(1)}%`;
+      }
+    } else if (state === "sleeping") {
+      idleTxt.textContent = `Sleeping (${mem.last_unload_reason || "standby"}) — auto-wakes on next request.`;
+      idleFill.style.width = "0%";
+    } else {
+      idleTxt.textContent = "No checkpoint loaded in RAM.";
+      idleFill.style.width = "0%";
+    }
+  }
+
+  // Highlight active idle timeout button
+  document.querySelectorAll("#wm-idle-group .seg").forEach((btn) => {
+    const val = parseInt(btn.dataset.idle, 10);
+    btn.classList.toggle("active", val === (mem.idle_timeout_s ?? 600));
+    btn.disabled = !canAdmin;
+  });
+}
+
+function renderEvalAssetBanner(assets) {
+  const banner = $("eval-assets-banner");
+  const txt = $("eval-assets-notice-text");
+  if (!banner || !txt || !assets) return;
+  const has512 = !!assets.ev512?.present;
+  const has2048 = !!assets.ev2048?.present;
+  const missing = [];
+  if (!has512) missing.push("eval512_balanced.pt");
+  if (!has2048) missing.push("eval2048_balanced.pt");
+
+  $("btn-eval-512").disabled = !has512;
+  $("btn-eval-512").title = has512 ? "Evaluate on locked ev512 split" : "Upload eval512_balanced.pt in Weights & Assets Manager";
+  $("btn-eval-2048").disabled = !has2048;
+  $("btn-eval-2048").title = has2048 ? "Evaluate on locked EV2048 split" : "Upload eval2048_balanced.pt in Weights & Assets Manager";
+  $("btn-run-norms").disabled = !has512;
+  $("btn-run-rope").disabled = !has512;
+
+  if (missing.length) {
+    banner.classList.remove("hidden");
+    txt.innerHTML = `Optional eval asset${missing.length > 1 ? "s" : ""} not installed: <code>${missing.map(esc).join("</code>, <code>")}</code>. Generation, Attention X-Ray, DLA &amp; Soul Probes all work without them.`;
+  } else {
+    banner.classList.add("hidden");
+  }
+}
+
+function renderWeightsDrawer() {
+  const st = APP.status;
+  if (!st) return;
+  const auth = st.auth || {};
+  const canAdmin = !auth.required || auth.unlocked;
+  const ckpts = st.checkpoints || [];
+  const assets = st.assets || {};
+
+  // Topbar count & lock icons
+  $("weights-count-badge").textContent = String(ckpts.length);
+  $("mobile-weights-count").textContent = String(ckpts.length);
+  const lockIcon = $("weights-lock-icon");
+  if (lockIcon) {
+    if (auth.required) {
+      lockIcon.classList.remove("hidden");
+      lockIcon.textContent = auth.unlocked ? "🔓" : "🔒";
+    } else {
+      lockIcon.classList.add("hidden");
+    }
+  }
+
+  // Empty-state onboarding banner
+  $("empty-weights-banner")?.classList.toggle("hidden", ckpts.length > 0 || !!st.model?.loaded);
+
+  // Hide custom path input in managed-only / locked mode
+  const hideCustom = !!auth.managed_only || (!!auth.required && !auth.unlocked);
+  $("ckpt-custom")?.classList.toggle("hidden", hideCustom);
+
+  // Hide CUDA option when no GPU is present
+  const devSel = $("device-select");
+  if (devSel) {
+    const cudaOpt = devSel.querySelector('option[value="cuda"]');
+    if (cudaOpt) cudaOpt.hidden = !st.cuda_available;
+    const autoOpt = devSel.querySelector('option[value="auto"]');
+    if (autoOpt) {
+      autoOpt.textContent = st.cuda_available
+        ? "auto (cuda)"
+        : `auto (${auth.default_dtype || "fp32"})`;
+    }
+  }
+
+  // Auth bar
+  const authSec = $("wm-auth-section");
+  if (authSec) {
+    authSec.classList.toggle("hidden", !auth.required);
+    $("wm-auth-locked")?.classList.toggle("hidden", !auth.required || auth.unlocked);
+    $("wm-auth-unlocked")?.classList.toggle("hidden", !auth.required || !auth.unlocked);
+  }
+
+  // Upload dropzone state & format hints
+  const dz = $("wm-dropzone");
+  if (dz) {
+    dz.classList.toggle("disabled", !canAdmin);
+    $("wm-max-upload-pill").textContent = `max ${auth.max_upload_mb || 2048} MB`;
+    $("wm-format-hint").textContent = auth.allow_pickle ? ".safetensors · .pt · .pth" : ".safetensors · .pt (pickle off)";
+    $("wm-file-input").accept = auth.allow_pickle ? ".safetensors,.pt,.pth" : ".safetensors,.pt";
+  }
+
+  // CLI helper command
+  const cliEl = $("wm-cli-cmd");
+  if (cliEl) {
+    const origin = window.location.origin;
+    const tokFlag = auth.required ? ` \\\n  --token "$PAPOTE_ADMIN_TOKEN"` : "";
+    cliEl.textContent = `uv run python scripts/export_safetensors.py path/to/model.pt \\\n  --push ${origin}${tokFlag}`;
+  }
+
+  // Storage meta
+  $("wm-ckpt-count").textContent = String(ckpts.length);
+  const stor = st.storage || {};
+  $("wm-storage-meta").textContent =
+    stor.disk_free_gb != null
+      ? `${stor.managed_weights_mb ?? 0} MB stored · ${stor.disk_free_gb} GB free`
+      : `${stor.managed_weights_mb ?? 0} MB stored`;
+
+  // Checkpoint cards
+  const list = $("wm-ckpt-list");
+  if (!ckpts.length) {
+    list.innerHTML = `<div class="empty-hint">No checkpoints yet. Drop a <code>.safetensors</code> or <code>.pt</code> file above to get started.</div>`;
+  } else {
+    const activePath = st.model?.loaded ? st.model.ckpt_path : null;
+    const standbyPath = !st.model?.loaded && st.model?.sleeping ? st.model.standby_ckpt_path : null;
+    const defaultDev = st.cuda_available ? "auto" : "cpu-bf16";
+
+    list.innerHTML = ckpts
+      .map((c) => {
+        const isActive = activePath === c.path;
+        const isStandby = standbyPath === c.path;
+        const fmtCls = c.format === "safetensors" ? "pill-good" : c.format === "pt" ? "pill-accent" : "pill-warn";
+        const badges = [
+          `<span class="pill ${fmtCls}">${esc((c.format || "pt").toUpperCase())}</span>`,
+          c.is_bf16 ? `<span class="pill">bf16</span>` : "",
+          c.has_bpe ? `<span class="pill pill-good">BPE ✓</span>` : "",
+          isActive ? `<span class="pill pill-accent">ACTIVE</span>` : isStandby ? `<span class="pill" style="border-color:var(--violet);color:var(--violet)">STANDBY</span>` : "",
+          !c.managed ? `<span class="pill pill-muted">local</span>` : "",
+        ].filter(Boolean).join("");
+
+        const metaBits = [
+          c.model_spec || null,
+          c.params_total_m ? `${c.params_total_m}M` : null,
+          c.context_size ? `ctx ${c.context_size}` : null,
+          `${c.size_mb} MB`,
+          fmtDateShort(c.mtime),
+        ].filter(Boolean).join(" · ");
+
+        const isRenaming = APP.renamingName === c.name;
+        const isConfirmDel = APP.pendingDeleteName === c.name;
+
+        const nameRow = isRenaming
+          ? `<div class="wm-rename-row">
+               <input type="text" class="wm-rename-input" data-old="${esc(c.name)}" value="${esc(c.name)}" />
+               <button class="btn btn-sm btn-primary btn-wm-rename-save" data-old="${esc(c.name)}" type="button">Save</button>
+               <button class="btn btn-sm btn-ghost btn-wm-rename-cancel" type="button">Cancel</button>
+             </div>`
+          : `<div class="wm-item-top">
+               <div class="wm-item-name">${esc(c.name)}</div>
+               <div class="wm-item-badges">${badges}</div>
+             </div>`;
+
+        const leftActions = isActive
+          ? `<button class="btn btn-sm btn-secondary" disabled type="button">Loaded ✓</button>
+             ${canAdmin ? `<button class="btn btn-sm btn-ghost btn-wm-sleep-inline" type="button">Sleep</button>` : ""}`
+          : `<button class="btn btn-sm btn-primary btn-wm-load" data-path="${esc(c.path)}" data-dev="${defaultDev}" type="button">${isStandby ? "Wake" : "Load"}${!st.cuda_available ? " (bf16)" : ""}</button>
+             ${!st.cuda_available ? `<button class="btn btn-sm btn-ghost btn-wm-load" data-path="${esc(c.path)}" data-dev="cpu-fp32" type="button">fp32</button>` : ""}`;
+
+        let rightActions = "";
+        if (c.managed && canAdmin && !isRenaming) {
+          if (isConfirmDel) {
+            rightActions = `
+              <button class="btn btn-sm btn-danger btn-wm-del-confirm" data-name="${esc(c.name)}" type="button">Confirm Delete</button>
+              <button class="btn btn-sm btn-ghost btn-wm-del-cancel" type="button">Cancel</button>
+            `;
+          } else {
+            rightActions = `
+              <button class="btn btn-sm btn-ghost btn-wm-rename" data-name="${esc(c.name)}" type="button">Rename</button>
+              <button class="btn btn-sm btn-danger btn-wm-del" data-name="${esc(c.name)}" type="button">Delete</button>
+            `;
+          }
+        }
+
+        return `
+          <div class="wm-item${isActive ? " is-active" : isStandby ? " is-standby" : ""}">
+            ${nameRow}
+            <div class="wm-item-meta">${esc(metaBits)}</div>
+            <div class="wm-item-actions">
+              <div class="btn-row-inline">${leftActions}</div>
+              <div class="btn-row-inline">${rightActions}</div>
+            </div>
+          </div>`;
+      })
+      .join("");
+
+    // Bind checkpoint card actions
+    list.querySelectorAll(".btn-wm-load").forEach((b) => {
+      b.onclick = () => loadCheckpointPath(b.dataset.path, b.dataset.dev || "auto");
+    });
+    list.querySelectorAll(".btn-wm-sleep-inline").forEach((b) => {
+      b.onclick = sleepModelNow;
+    });
+    list.querySelectorAll(".btn-wm-rename").forEach((b) => {
+      b.onclick = () => {
+        APP.renamingName = b.dataset.name;
+        APP.pendingDeleteName = null;
+        renderWeightsDrawer();
+        const inp = list.querySelector(".wm-rename-input");
+        if (inp) { inp.focus(); inp.select(); }
+      };
+    });
+    list.querySelectorAll(".btn-wm-rename-cancel").forEach((b) => {
+      b.onclick = () => { APP.renamingName = null; renderWeightsDrawer(); };
+    });
+    list.querySelectorAll(".btn-wm-rename-save").forEach((b) => {
+      b.onclick = async () => {
+        const inp = list.querySelector(".wm-rename-input");
+        const newName = inp?.value.trim();
+        if (!newName || newName === b.dataset.old) {
+          APP.renamingName = null;
+          renderWeightsDrawer();
+          return;
+        }
+        try {
+          await apiJson("/api/weights/rename", {
+            method: "POST",
+            body: JSON.stringify({ old_name: b.dataset.old, new_name: newName }),
+          });
+          APP.renamingName = null;
+          toast(`Renamed to ${newName}`);
+          await refreshStatus();
+        } catch (e) {
+          toast(`Rename failed: ${e.message}`, true);
+        }
+      };
+    });
+    list.querySelectorAll(".btn-wm-del").forEach((b) => {
+      b.onclick = () => {
+        APP.pendingDeleteName = b.dataset.name;
+        APP.renamingName = null;
+        renderWeightsDrawer();
+        clearTimeout(APP._delConfirmTimer);
+        APP._delConfirmTimer = setTimeout(() => {
+          if (APP.pendingDeleteName === b.dataset.name) {
+            APP.pendingDeleteName = null;
+            renderWeightsDrawer();
+          }
+        }, 6000);
+      };
+    });
+    list.querySelectorAll(".btn-wm-del-cancel").forEach((b) => {
+      b.onclick = () => { APP.pendingDeleteName = null; renderWeightsDrawer(); };
+    });
+    list.querySelectorAll(".btn-wm-del-confirm").forEach((b) => {
+      b.onclick = () => deleteCheckpoint(b.dataset.name);
+    });
+  }
+
+  // Optional benchmark & tokenizer assets
+  const assetOrder = ["bpe", "lexicon", "ev512", "ev2048"];
+  $("wm-assets-list").innerHTML = assetOrder
+    .map((k) => {
+      const a = assets[k];
+      if (!a) return "";
+      const statusBadge = a.present
+        ? `<span class="pill pill-good">${a.size_mb} MB</span>`
+        : `<span class="pill pill-muted">Optional</span>`;
+      const actions = canAdmin
+        ? `<button class="btn btn-sm btn-secondary btn-wm-asset-up" data-key="${esc(k)}" type="button">${a.present ? "Replace" : "Upload"}</button>` +
+          (a.present && a.managed
+            ? `<button class="btn btn-sm btn-ghost btn-wm-asset-del" data-key="${esc(k)}" type="button" title="Remove managed asset">✕</button>`
+            : "")
+        : "";
+      return `
+        <div class="wm-asset-row">
+          <div class="wm-asset-info">
+            <div class="wm-asset-title">
+              <span class="wm-asset-dot${a.present ? " present" : ""}"></span>
+              <span>${esc(a.label)}</span>
+              ${statusBadge}
+            </div>
+            <div class="wm-asset-sub"><code>${esc(a.filename)}</code> · ${esc(a.purpose)}</div>
+          </div>
+          <div class="wm-asset-actions">${actions}</div>
+        </div>`;
+    })
+    .join("");
+
+  $("wm-assets-list").querySelectorAll(".btn-wm-asset-up").forEach((b) => {
+    b.onclick = () => {
+      APP.pendingAssetKey = b.dataset.key;
+      const inp = $("wm-asset-file-input");
+      inp.value = "";
+      inp.accept = b.dataset.key === "ev512" || b.dataset.key === "ev2048" ? ".pt" : ".json";
+      inp.click();
+    };
+  });
+  $("wm-assets-list").querySelectorAll(".btn-wm-asset-del").forEach((b) => {
+    b.onclick = () => deleteAsset(b.dataset.key);
+  });
+
+  renderRuntimeIndicators();
+  renderEvalAssetBanner(assets);
+}
+
+function openWeightsDrawer(opts = {}) {
+  closeTokenSheet();
+  setTopbarDrawer(false);
+  $("weights-backdrop")?.classList.add("open");
+  $("weights-drawer")?.classList.add("open");
+  $("weights-drawer")?.setAttribute("aria-hidden", "false");
+  refreshStatus(true).then(() => {
+    if (opts.scrollToAssets) {
+      $("wm-assets-section")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }).catch(() => {});
+}
+
+function closeWeightsDrawer() {
+  $("weights-backdrop")?.classList.remove("open");
+  $("weights-drawer")?.classList.remove("open");
+  $("weights-drawer")?.setAttribute("aria-hidden", "true");
+  APP.pendingDeleteName = null;
+  APP.renamingName = null;
+}
+
+async function sleepModelNow() {
+  try {
+    const res = await apiJson("/api/unload", { method: "POST" });
+    if (res.unloaded) {
+      toast(`Model sleeping · freed ${res.freed_mb} MB (RSS ${res.rss_before_mb} → ${res.rss_after_mb} MB)`);
+    } else if (res.busy) {
+      toast("Model is currently busy running inference.", true);
+    } else {
+      toast("Model is already unloaded.");
+    }
+    await refreshStatus(true);
+  } catch (e) {
+    toast(`Unload failed: ${e.message}`, true);
+  }
+}
+
+async function setIdleTimeout(seconds) {
+  try {
+    const res = await apiJson("/api/settings/idle", {
+      method: "POST",
+      body: JSON.stringify({ idle_timeout_s: seconds }),
+    });
+    toast(res.idle_timeout_s > 0 ? `Auto-sleep set to ${fmtDuration(res.idle_timeout_s)}` : "Auto-sleep disabled");
+    await refreshStatus(true);
+  } catch (e) {
+    toast(`Failed to update idle timer: ${e.message}`, true);
+  }
+}
+
+async function deleteCheckpoint(name) {
+  try {
+    await apiJson(`/api/weights/${encodeURIComponent(name)}`, { method: "DELETE" });
+    APP.pendingDeleteName = null;
+    toast(`Deleted ${name}`);
+    await refreshStatus();
+  } catch (e) {
+    toast(`Delete failed: ${e.message}`, true);
+  }
+}
+
+async function deleteAsset(key) {
+  try {
+    const res = await apiJson(`/api/assets/${encodeURIComponent(key)}`, { method: "DELETE" });
+    toast(`Removed ${res.deleted}`);
+    await refreshStatus();
+  } catch (e) {
+    toast(`Remove failed: ${e.message}`, true);
+  }
+}
+
+function uploadWeightFile(file) {
+  return new Promise((resolve, reject) => {
+    if (APP.uploadXhr) return reject(new Error("Another upload is already in progress."));
+    const autoload = $("chk-wm-autoload")?.checked ? "1" : "0";
+    const url = `/api/weights/upload?filename=${encodeURIComponent(file.name)}&overwrite=1&autoload=${autoload}`;
+
+    const card = $("wm-upload-progress");
+    const fill = $("wm-prog-fill");
+    const stats = $("wm-prog-stats");
+    $("wm-prog-name").textContent = file.name;
+    fill.style.width = "0%";
+    stats.textContent = `Starting upload (${(file.size / (1024 ** 2)).toFixed(1)} MB)...`;
+    card.classList.remove("hidden");
+
+    const xhr = new XMLHttpRequest();
+    APP.uploadXhr = xhr;
+    const t0 = performance.now();
+
+    xhr.open("POST", url, true);
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+
+    xhr.upload.onprogress = (ev) => {
+      if (!ev.lengthComputable) return;
+      const pct = Math.min(100, (ev.loaded / ev.total) * 100);
+      fill.style.width = `${pct.toFixed(1)}%`;
+      const dt = Math.max(0.1, (performance.now() - t0) / 1000);
+      const mbDone = ev.loaded / (1024 ** 2);
+      const mbTot = ev.total / (1024 ** 2);
+      const speed = mbDone / dt;
+      if (pct >= 99.9) {
+        stats.textContent = `${mbTot.toFixed(1)} MB uploaded · validating tensors & architecture...`;
+      } else {
+        const eta = speed > 0.05 ? Math.max(1, Math.round((mbTot - mbDone) / speed)) : 0;
+        stats.textContent = `${mbDone.toFixed(1)} / ${mbTot.toFixed(1)} MB (${pct.toFixed(0)}%) · ${speed.toFixed(1)} MB/s${eta ? ` · ~${eta}s left` : ""}`;
+      }
+    };
+
+    xhr.onload = () => {
+      APP.uploadXhr = null;
+      card.classList.add("hidden");
+      let data = {};
+      try { data = JSON.parse(xhr.responseText || "{}"); } catch {}
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(data);
+      } else {
+        reject(new Error(data.error || `Upload failed (HTTP ${xhr.status})`));
+      }
+    };
+    xhr.onerror = () => {
+      APP.uploadXhr = null;
+      card.classList.add("hidden");
+      reject(new Error("Network error during upload."));
+    };
+    xhr.onabort = () => {
+      APP.uploadXhr = null;
+      card.classList.add("hidden");
+      reject(new Error("Upload cancelled."));
+    };
+
+    xhr.send(file);
+  });
+}
+
+async function handleWeightFiles(fileList) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  const auth = APP.status?.auth || {};
+  if (auth.required && !auth.unlocked) {
+    toast("Unlock admin access above before uploading checkpoints.", true);
+    $("wm-auth-input")?.focus();
+    return;
+  }
+  for (const file of files) {
+    try {
+      const res = await uploadWeightFile(file);
+      const spec = res.validation?.model_spec ? ` (${res.validation.model_spec})` : "";
+      toast(`Uploaded ${res.name}${spec} · ${res.size_mb} MB`);
+      await refreshStatus();
+    } catch (e) {
+      toast(e.message, true);
+      break;
+    }
+  }
+}
+
+async function uploadAssetFile(key, file) {
+  const url = `/api/assets/upload?key=${encodeURIComponent(key)}`;
+  toast(`Uploading ${file.name} (${(file.size / (1024 ** 2)).toFixed(2)} MB)...`);
+  try {
+    const resp = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: file,
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    toast(`Installed ${data.filename} (${data.size_mb} MB)`);
+    await refreshStatus();
+  } catch (e) {
+    toast(`Asset upload failed: ${e.message}`, true);
+  }
 }
 
 function renderSavedList(files) {
@@ -186,37 +816,44 @@ function renderSavedList(files) {
     .join("");
 }
 
-async function refreshStatus() {
-  const st = await apiJson("/api/status");
-  APP.status = st;
-  renderModelPills(st.model);
-  renderSavedList(st.saved_files || []);
+async function refreshStatus(silent = false) {
+  try {
+    const st = await apiJson("/api/status");
+    APP.status = st;
+    APP.runtimeSyncedAt = Date.now();
+    renderModelPills(st.model, st.memory);
+    renderSavedList(st.saved_files || []);
 
-  const sel = $("ckpt-select");
-  const cur = st.model?.ckpt_path || "";
-  sel.innerHTML = "";
-  if (!st.checkpoints.length) {
-    sel.innerHTML = `<option value="">(no local checkpoints found)</option>`;
-  } else {
-    for (const c of st.checkpoints) {
-      const opt = document.createElement("option");
-      opt.value = c.path;
-      opt.textContent = `${c.name} (${c.size_mb} MB)${c.is_bf16 ? " · bf16" : ""}`;
-      if (c.path === cur) opt.selected = true;
-      sel.appendChild(opt);
+    const sel = $("ckpt-select");
+    const cur = st.model?.ckpt_path || st.model?.standby_ckpt_path || "";
+    sel.innerHTML = "";
+    if (!st.checkpoints.length) {
+      sel.innerHTML = `<option value="">(no checkpoints — click Weights to upload)</option>`;
+    } else {
+      for (const c of st.checkpoints) {
+        const opt = document.createElement("option");
+        opt.value = c.path;
+        const spec = c.model_spec ? `${c.model_spec} · ` : "";
+        const fmt = c.format === "safetensors" ? "safetensors" : c.is_bf16 ? "bf16" : c.format;
+        opt.textContent = `${c.name} (${spec}${c.size_mb} MB · ${fmt})`;
+        if (c.path === cur) opt.selected = true;
+        sel.appendChild(opt);
+      }
     }
+    renderWeightsDrawer();
+    renderReferenceLeaderboard(st.references || [], APP.liveEval);
+  } catch (e) {
+    if (!silent) throw e;
   }
-  renderReferenceLeaderboard(st.references || [], APP.liveEval);
 }
 
-async function loadCheckpointUI() {
-  const custom = $("ckpt-custom").value.trim();
-  const path = custom || $("ckpt-select").value;
-  if (!path) return toast("Select or enter a checkpoint path.", true);
-  const device = $("device-select").value;
+async function loadCheckpointPath(path, device = "auto") {
+  if (!path) return toast("Select or upload a checkpoint first.", true);
   const btn = $("btn-load-ckpt");
-  btn.disabled = true;
-  toast(`Loading ${path}...`);
+  if (btn) btn.disabled = true;
+  setRuntimeStateClass($("brand-dot"), "waking");
+  setRuntimeStateClass($("runtime-pill"), "waking");
+  toast(`Loading ${path.split("/").pop()}...`);
   try {
     const res = await apiJson("/api/load", {
       method: "POST",
@@ -225,9 +862,18 @@ async function loadCheckpointUI() {
     APP.gatesLoaded = false;
     APP.traceData = null;
     APP.pairsData = null;
+    APP.charData = null;
+    APP.dialogueResults = null;
     APP.liveEval = null;
-    renderModelPills(res.model);
-    toast(`Loaded ${res.model.ckpt_name} on ${res.model.device}`);
+    $("char-verdict-banner")?.classList.add("hidden");
+    $("char-kpis")?.classList.add("hidden");
+    $("dialogue-summary")?.classList.add("hidden");
+    renderCharStages(null);
+    renderCharAxes(null);
+    renderCharTable();
+    renderDialogueCards();
+    renderModelPills(res.model, res.memory);
+    toast(`Loaded ${res.model.ckpt_name} (${res.model.dtype}) on ${res.model.device}`);
     setTopbarDrawer(false);
     await refreshStatus();
     if (document.querySelector(".tab.active")?.dataset.tab === "anatomy") {
@@ -235,9 +881,18 @@ async function loadCheckpointUI() {
     }
   } catch (e) {
     toast(`Load failed: ${e.message}`, true);
+    await refreshStatus(true);
   } finally {
-    btn.disabled = false;
+    if (btn) btn.disabled = false;
   }
+}
+
+async function loadCheckpointUI() {
+  const customEl = $("ckpt-custom");
+  const custom = customEl && !customEl.classList.contains("hidden") ? customEl.value.trim() : "";
+  const path = custom || $("ckpt-select").value;
+  const device = $("device-select").value;
+  await loadCheckpointPath(path, device);
 }
 
 // =========================================================================
@@ -426,6 +1081,8 @@ async function runGenerate() {
 
   const t0 = performance.now();
   let genCount = 0;
+  const wasSleeping = APP.status?.memory?.state === "sleeping";
+  maybeNotifyWake();
 
   try {
     const resp = await fetch("/api/generate/stream", {
@@ -493,6 +1150,7 @@ async function runGenerate() {
     APP.generating = false;
     $("btn-gen").disabled = false;
     $("btn-stop").disabled = true;
+    refreshStatus(true);
   }
 }
 
@@ -510,6 +1168,7 @@ async function runTrace(queryPos = null) {
   const text = $("attn-prompt").value;
   if (!text.trim()) return toast("Enter prompt text to trace.", true);
   $("btn-trace").disabled = true;
+  maybeNotifyWake();
   toast("Tracing prompt...");
   try {
     const data = await apiJson("/api/trace", {
@@ -525,6 +1184,7 @@ async function runTrace(queryPos = null) {
     if (APP.selectedHead.head >= data.num_heads) APP.selectedHead.head = 0;
     renderTrace(data);
     toast(`Traced ${data.seq_len} tokens (query pos #${data.query_pos})`);
+    refreshStatus(true);
   } catch (e) {
     toast(`Trace failed: ${e.message}`, true);
   } finally {
@@ -1169,6 +1829,7 @@ async function runDla() {
   if (!prompt || !target_good) return toast("Provide prompt and target_good.", true);
 
   $("btn-run-dla").disabled = true;
+  maybeNotifyWake();
   toast("Computing exact Direct Logit Attribution...");
   try {
     const res = await apiJson("/api/mech/dla", {
@@ -1182,6 +1843,7 @@ async function runDla() {
     });
     renderDla(res);
     toast(`Exact DLA complete (recon_err = ${res.recon_err.toExponential(1)})`);
+    refreshStatus(true);
   } catch (e) {
     toast(`DLA error: ${e.message}`, true);
   } finally {
@@ -1303,6 +1965,8 @@ function initProbeSubtabs() {
       b.classList.add("active");
       const sub = b.dataset.psub;
       document.querySelectorAll(".psub-panel").forEach((p) => p.classList.toggle("active", p.id === `psub-${sub}`));
+      $("btn-run-pairs")?.classList.toggle("hidden", sub !== "pairs");
+      $("btn-run-char")?.classList.toggle("hidden", sub !== "char");
     };
   });
 }
@@ -1403,6 +2067,7 @@ function renderPairsTable() {
 async function runAllPairs() {
   const btn = $("btn-run-pairs");
   btn.disabled = true;
+  maybeNotifyWake();
   toast("Running all 40 Soul Probes v2 minimal pairs...");
   try {
     const res = await apiJson("/api/probes/pairs", {
@@ -1440,8 +2105,187 @@ async function runAllPairs() {
     });
     renderPairsTable();
     toast(`Minimal pairs complete: ${res.n_ok}/${res.n_tot} (${res.overall_acc_pct}%) in ${res.elapsed_s}s`);
+    refreshStatus(true);
   } catch (e) {
     toast(`Minimal pairs failed: ${e.message}`, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+const CHAR_STAGE_META = [
+  { key: "stage1_turn", title: "Stage 1 · Turn Mechanics", target: "Chat gate ≥70% (Δ≥+1.0)", bar: 70 },
+  { key: "stage2_binding", title: "Stage 2 · 2-Char Binding & Attribution", target: "Chat gate ≥65% (Δ≥+0.8)", bar: 65 },
+  { key: "stage3_perspective", title: "Stage 3 · Parity, Deixis & Epistemic", target: "Plot/CoT gate ≥70% (Δ≥+1.0)", bar: 70 },
+];
+
+function renderCharStages(res) {
+  const box = $("char-stages");
+  if (!box) return;
+  if (!res?.by_stage) {
+    box.innerHTML = `<div class="empty-hint">Click <strong>Run All 80 Chat &amp; Turn Pairs</strong> to score Stage 1 (Turn Mechanics), Stage 2 (2-Character Binding &amp; Attribution), and Stage 3 (Parity, Deixis &amp; Epistemic Split).</div>`;
+    return;
+  }
+  box.innerHTML = CHAR_STAGE_META.map((st) => {
+    const v = res.by_stage[st.key];
+    if (!v) return "";
+    const pct = Math.max(0, Math.min(100, v.strict_pair_pct));
+    const fillCol = pct >= st.bar ? "var(--good)" : pct >= 40 ? "var(--warn)" : "var(--bad)";
+    return `
+      <div class="stage-card">
+        <div class="stage-head">
+          <span class="stage-title">${esc(st.title)}</span>
+          <span class="stage-nums"><strong style="color:${fillCol}">${v.n_strict}/${v.n_pairs} (${v.strict_pair_pct.toFixed(1)}%)</strong> · Δ=${v.track_margin >= 0 ? "+" : ""}${v.track_margin.toFixed(2)}</span>
+        </div>
+        <div class="stage-bar-bg"><div class="stage-bar-fill" style="width:${pct}%;background:${fillCol}"></div></div>
+        <div class="stage-meta">
+          <span>Contrast (Δ&gt;0): ${v.contrast_pct.toFixed(0)}% · |skew|: ${v.mean_abs_skew.toFixed(2)}</span>
+          <span>${esc(st.target)}</span>
+        </div>
+      </div>`;
+  }).join("");
+}
+
+function renderCharAxes(res) {
+  const axBox = $("char-axes");
+  if (!axBox) return;
+  const order = APP.catalog?.char_axes_order || Object.keys(res?.by_axis || {});
+  if (!res?.by_axis) {
+    axBox.innerHTML = order
+      .map(
+        (ax) => `
+        <div class="axis-card${APP.charAxisFilter === ax ? " active" : ""}" data-cax="${esc(ax)}">
+          <div class="ax-name">${esc(ax)}</div>
+          <div class="ax-score muted">— / 10</div>
+          <div class="ax-sub">not run yet</div>
+        </div>`
+      )
+      .join("");
+  } else {
+    axBox.innerHTML = order
+      .map((ax) => {
+        const v = res.by_axis[ax];
+        if (!v) return "";
+        const col = v.strict_pair_pct >= 60 ? "var(--good)" : v.strict_pair_pct >= 30 ? "var(--warn)" : "var(--ink)";
+        return `
+          <div class="axis-card${APP.charAxisFilter === ax ? " active" : ""}" data-cax="${esc(ax)}">
+            <div class="ax-name">${esc(ax)}</div>
+            <div class="ax-score" style="color:${col}">${v.n_strict}/${v.n_pairs} <span style="font-size:13px;color:var(--muted)">(${v.strict_pair_pct}%)</span></div>
+            <div class="ax-sub">Δ=${v.track_margin >= 0 ? "+" : ""}${v.track_margin.toFixed(2)} · ctr ${v.contrast_pct.toFixed(0)}% · |sk| ${v.mean_abs_skew.toFixed(2)}</div>
+          </div>`;
+      })
+      .join("");
+  }
+  axBox.querySelectorAll(".axis-card").forEach((c) => {
+    c.onclick = () => {
+      APP.charAxisFilter = APP.charAxisFilter === c.dataset.cax ? null : c.dataset.cax;
+      axBox.querySelectorAll(".axis-card").forEach((x) => x.classList.toggle("active", x.dataset.cax === APP.charAxisFilter));
+      renderCharTable();
+    };
+  });
+}
+
+function renderCharTable() {
+  const cat = APP.catalog?.char_pairs || [];
+  const tbody = $("char-table")?.querySelector("tbody");
+  if (!tbody) return;
+  const filter = APP.charAxisFilter;
+  $("char-filter-lbl").textContent = filter ? `Showing: ${filter}` : `Showing: All ${cat.length}`;
+
+  const resMap = {};
+  if (APP.charData?.details) {
+    for (const [ax, arr] of Object.entries(APP.charData.details)) {
+      arr.forEach((r) => { resMap[`${ax}::${r.label}`] = r; });
+    }
+  }
+
+  tbody.innerHTML = cat
+    .filter((p) => !filter || p.axis === filter)
+    .map((p) => {
+      const r = resMap[`${p.axis}::${p.label}`];
+      const badge = r
+        ? r.strict_ok
+          ? `<span class="pill pill-good">PASS</span>`
+          : r.contrast_ok
+          ? `<span class="pill pill-warn">CTR+</span>`
+          : `<span class="pill pill-bad">FAIL</span>`
+        : `<span class="pill pill-muted">—</span>`;
+      const mPair = r
+        ? `<span style="color:${r.m_a > 0 ? "var(--good)" : "var(--bad)"}">${r.m_a >= 0 ? "+" : ""}${r.m_a.toFixed(2)}</span> / <span style="color:${r.m_b > 0 ? "var(--good)" : "var(--bad)"}">${r.m_b >= 0 ? "+" : ""}${r.m_b.toFixed(2)}</span>`
+        : `${esc(p.cand_a.trim())} ↔ ${esc(p.cand_b.trim())}`;
+      const dSkew = r
+        ? `<strong style="color:${r.track_margin > 0 ? "var(--good)" : "var(--bad)"}">${r.track_margin >= 0 ? "+" : ""}${r.track_margin.toFixed(2)}</strong> <span class="muted">(${r.skew >= 0 ? "+" : ""}${r.skew.toFixed(2)})</span>`
+        : "—";
+      const gTag = p.same_gender ? "" : ` <span class="pill pill-muted">mixed</span>`;
+      return `
+        <tr>
+          <td>${badge}</td>
+          <td class="muted">${esc(p.axis)}</td>
+          <td title="${esc(p.prompt_a)}"><strong>${esc(p.label)}</strong>${gTag}<div class="muted" style="font-family:var(--sans);font-size:11px;max-width:340px;white-space:normal">${esc(p.prompt_a.replace(/\n/g, " ↵ ").slice(0, 100))}${p.prompt_a.length > 100 ? "…" : ""}</div></td>
+          <td>${mPair}</td>
+          <td>${dSkew}</td>
+          <td>
+            <div class="btn-row-inline">
+              <button class="btn btn-sm btn-secondary btn-char-dla" data-idx="${p.idx}" data-side="a">DLA A</button>
+              <button class="btn btn-sm btn-ghost btn-char-dla" data-idx="${p.idx}" data-side="b">DLA B</button>
+            </div>
+          </td>
+        </tr>`;
+    })
+    .join("");
+
+  tbody.querySelectorAll(".btn-char-dla").forEach((btn) => {
+    btn.onclick = () => {
+      const p = cat[parseInt(btn.dataset.idx, 10)];
+      const isA = btn.dataset.side === "a";
+      $("dla-prompt").value = isA ? p.prompt_a : p.prompt_b;
+      $("dla-good").value = isA ? p.cand_a : p.cand_b;
+      $("dla-bad").value = isA ? p.cand_b : p.cand_a;
+      switchTab("dla");
+      runDla();
+    };
+  });
+}
+
+async function runAllCharPairs() {
+  const btn = $("btn-run-char");
+  btn.disabled = true;
+  maybeNotifyWake();
+  toast("Running all 80 counterbalanced 2×2 Chat & Turn-Tracking pairs (160 queries)...");
+  try {
+    const res = await apiJson("/api/probes/char", {
+      method: "POST",
+      body: JSON.stringify({ force: true }),
+    });
+    APP.charData = res;
+    const v = res.readiness?.verdict || "PRE_TURN";
+    const vCls = v === "PLOT_COT_READY" || v === "CHAT_READY" ? "pill-good" : v === "SYNTAX_ONLY" ? "pill-warn" : "pill-bad";
+    const banner = $("char-verdict-banner");
+    banner.classList.remove("hidden");
+    banner.innerHTML = `
+      <div class="btn-row-inline">
+        <span class="muted" style="font-size:12px;font-weight:700">CHAT-READINESS GATE</span>
+        <span class="pill ${vCls}" style="font-size:12.5px;padding:4px 10px">${esc(v)}</span>
+      </div>
+      <div class="verdict-reason">${esc(res.readiness?.reason || "")}</div>
+    `;
+    $("char-kpis").classList.remove("hidden");
+    $("char-kpis").innerHTML = `
+      <div class="kpi"><span>Strict 2×2 (${res.n_pairs})</span><strong style="color:var(--accent)">${res.n_strict}/${res.n_pairs} (${res.strict_pair_pct}%)</strong></div>
+      <div class="kpi"><span>Strict 95% CI</span><strong>[${res.strict_ci95[0]}%, ${res.strict_ci95[1]}%]</strong></div>
+      <div class="kpi"><span>Contrast (Δ&gt;0)</span><strong>${res.contrast_pct}%</strong></div>
+      <div class="kpi"><span>Track Margin Δ</span><strong style="color:${res.track_margin > 0 ? "var(--good)" : "var(--bad)"}">${res.track_margin >= 0 ? "+" : ""}${res.track_margin.toFixed(3)}</strong></div>
+      <div class="kpi"><span>Mean |Skew|</span><strong>${res.mean_abs_skew.toFixed(2)}</strong></div>
+      <div class="kpi"><span>Same-Gender</span><strong>${res.same_gender_strict_pct}%</strong></div>
+      <div class="kpi"><span>Time</span><strong>${res.elapsed_s}s</strong></div>
+    `;
+    renderCharStages(res);
+    renderCharAxes(res);
+    renderCharTable();
+    toast(`Chat/Turn benchmark complete: ${res.n_strict}/${res.n_pairs} (${v}) in ${res.elapsed_s}s`);
+    refreshStatus(true);
+  } catch (e) {
+    toast(`Chat/Turn pairs failed: ${e.message}`, true);
   } finally {
     btn.disabled = false;
   }
@@ -1607,6 +2451,89 @@ async function runVibe(indices = null, includeGreedy = true) {
   }
 }
 
+function renderDialogueCards() {
+  const scenes = APP.catalog?.dialogue_scenes || [];
+  const res = APP.dialogueResults;
+  const sumEl = $("dialogue-summary");
+  if (sumEl && res?.summary) {
+    sumEl.classList.remove("hidden");
+    const s = res.summary;
+    const totVoc = s.vocative_self_total + s.vocative_other_total;
+    sumEl.innerHTML = `
+      <div class="kpi"><span>Mean Turns</span><strong>${s.mean_gen_turns}</strong></div>
+      <div class="kpi"><span>Clean Alt%</span><strong style="color:${s.mean_clean_alt_pct >= 70 ? "var(--good)" : s.mean_clean_alt_pct >= 45 ? "var(--warn)" : "var(--bad)"}">${s.mean_clean_alt_pct}%</strong></div>
+      <div class="kpi"><span>Cast Fidelity</span><strong>${s.mean_cast_fidelity_pct}%</strong></div>
+      <div class="kpi"><span>Self-Address Voc.</span><strong style="color:${s.vocative_self_total > 0 ? "var(--bad)" : "var(--good)"}">${s.vocative_self_total}/${totVoc}</strong></div>
+      <div class="kpi"><span>Mean rep4%</span><strong>${s.mean_rep4_pct}%</strong></div>
+      <div class="kpi"><span>Mean nw4%</span><strong>${s.mean_nw4_pct}%</strong></div>
+    `;
+  }
+  const byIdx = {};
+  (res?.scenes || []).forEach((s) => { byIdx[s.idx] = s; });
+
+  const box = $("dialogue-cards");
+  if (!box) return;
+  box.innerHTML = scenes
+    .map((sc) => {
+      const r = byIdx[sc.idx];
+      const vocPill = r && r.vocative_self > 0
+        ? `<span class="pill pill-bad">self-voc ${r.vocative_self}</span>`
+        : "";
+      const badges = r
+        ? `<span class="pill">turns ${r.n_gen_turns}</span><span class="pill">alt ${r.clean_alt_pct}%</span><span class="pill">cast ${r.cast_fidelity_pct}%</span>${vocPill}<span class="pill">rep4 ${r.rep4_pct}%</span>`
+        : `<span class="pill pill-muted">${esc(sc.char_a)} · ${esc(sc.char_b)}</span>`;
+      const cont = r ? `<span class="p-cont">${esc(r.continuation)}</span>` : `<span class="muted"> (click Run)</span>`;
+      const xray = r ? `<button class="btn btn-sm btn-ghost btn-dlg-xray" data-idx="${sc.idx}">X-Ray →</button>` : "";
+      return `
+        <div class="probe-card">
+          <div class="probe-card-head">
+            <span class="probe-card-title">${esc(sc.tag)} <span class="muted">(${esc(sc.char_a)} / ${esc(sc.char_b)})</span></span>
+            <div class="btn-row-inline">
+              ${badges}
+              ${xray}
+              <button class="btn btn-sm btn-secondary btn-run-one-dlg" data-idx="${sc.idx}">Run</button>
+            </div>
+          </div>
+          <div class="probe-text"><span class="p-prompt">${esc(sc.prompt)}</span>${cont}</div>
+        </div>`;
+    })
+    .join("");
+
+  box.querySelectorAll(".btn-run-one-dlg").forEach((b) => {
+    b.onclick = () => runDialogue([parseInt(b.dataset.idx, 10)]);
+  });
+  box.querySelectorAll(".btn-dlg-xray").forEach((b) => {
+    b.onclick = () => {
+      const r = byIdx[parseInt(b.dataset.idx, 10)];
+      if (!r) return;
+      $("attn-prompt").value = r.prompt + r.continuation;
+      switchTab("attn");
+      runTrace();
+    };
+  });
+}
+
+async function runDialogue(indices = null) {
+  toast(indices ? "Generating multi-turn dialogue scene..." : "Running all 8 multi-turn dialogue scenes...");
+  try {
+    const res = await apiJson("/api/probes/dialogue", {
+      method: "POST",
+      body: JSON.stringify({ indices }),
+    });
+    if (indices && APP.dialogueResults) {
+      const map = new Map(APP.dialogueResults.scenes.map((s) => [s.idx, s]));
+      res.scenes.forEach((s) => map.set(s.idx, s));
+      APP.dialogueResults.scenes = Array.from(map.values());
+    } else {
+      APP.dialogueResults = res;
+    }
+    renderDialogueCards();
+    toast(`Dialogue rollout done in ${res.elapsed_s}s`);
+  } catch (e) {
+    toast(`Dialogue rollout error: ${e.message}`, true);
+  }
+}
+
 // =========================================================================
 // TAB 5: MODEL ANATOMY & EVAL
 // =========================================================================
@@ -1655,6 +2582,7 @@ function renderReferenceLeaderboard(refs, liveEval = null) {
 }
 
 async function runLiveEval(split) {
+  maybeNotifyWake();
   toast(`Evaluating ${split} (exact UTF-8 BPB + calibration)...`);
   $("btn-eval-512").disabled = true;
   $("btn-eval-2048").disabled = true;
@@ -1678,11 +2606,11 @@ async function runLiveEval(split) {
     `;
     renderReferenceLeaderboard(res.references, res);
     toast(`${split} done: clean3=${res.clean3.bpb.toFixed(5)} (${res.elapsed_s}s)`);
+    refreshStatus(true);
   } catch (e) {
     toast(`Eval failed: ${e.message}`, true);
   } finally {
-    $("btn-eval-512").disabled = false;
-    $("btn-eval-2048").disabled = false;
+    renderEvalAssetBanner(APP.status?.assets);
   }
 }
 
@@ -1755,6 +2683,7 @@ async function loadGatesAnatomy() {
 async function runNormsDiag() {
   const btn = $("btn-run-norms");
   btn.disabled = true;
+  maybeNotifyWake();
   toast("Computing residual norms & positional BPB on ev512...");
   try {
     const r = await apiJson("/api/mech/norms", { method: "POST", body: JSON.stringify({ max_chunks: 16 }) });
@@ -1778,16 +2707,18 @@ async function runNormsDiag() {
       <table class="data-table"><thead><tr><th>L</th><th>SA RMS</th><th>MLP RMS</th><th>SA/MLP</th><th>cos(SA,MLP)</th></tr></thead><tbody>${lRows}</tbody></table>
     `;
     toast("Residual norms & positional BPB ready.");
+    refreshStatus(true);
   } catch (e) {
     toast(`Norms error: ${e.message}`, true);
   } finally {
-    btn.disabled = false;
+    renderEvalAssetBanner(APP.status?.assets);
   }
 }
 
 async function runRopeDiag() {
   const btn = $("btn-run-rope");
   btn.disabled = true;
+  maybeNotifyWake();
   toast("Running RoPE phantom-gradient X-ray...");
   try {
     const r = await apiJson("/api/mech/rope", { method: "POST", body: JSON.stringify({ max_chunks: 8 }) });
@@ -1810,10 +2741,11 @@ async function runRopeDiag() {
       <div class="pill-strip">${rbPills}</div>
     `;
     toast("RoPE phantom X-ray ready.");
+    refreshStatus(true);
   } catch (e) {
     toast(`RoPE X-ray error: ${e.message}`, true);
   } finally {
-    btn.disabled = false;
+    renderEvalAssetBanner(APP.status?.assets);
   }
 }
 
@@ -1853,9 +2785,96 @@ async function init() {
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
       closeTokenSheet();
+      closeWeightsDrawer();
       setTopbarDrawer(false);
     }
   });
+
+  // Weights, Assets & Runtime Manager bindings
+  $("btn-open-weights")?.addEventListener("click", () => openWeightsDrawer());
+  $("btn-mobile-weights")?.addEventListener("click", () => openWeightsDrawer());
+  $("runtime-pill")?.addEventListener("click", () => openWeightsDrawer());
+  $("btn-empty-open-weights")?.addEventListener("click", () => openWeightsDrawer());
+  $("btn-open-assets-from-eval")?.addEventListener("click", () => openWeightsDrawer({ scrollToAssets: true }));
+  $("btn-close-weights")?.addEventListener("click", closeWeightsDrawer);
+  $("weights-backdrop")?.addEventListener("click", closeWeightsDrawer);
+  $("btn-quick-sleep")?.addEventListener("click", sleepModelNow);
+  $("btn-wm-sleep")?.addEventListener("click", sleepModelNow);
+
+  document.querySelectorAll("#wm-idle-group .seg").forEach((b) => {
+    b.onclick = () => setIdleTimeout(parseInt(b.dataset.idle, 10));
+  });
+
+  $("wm-auth-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const tok = $("wm-auth-input")?.value.trim();
+    if (!tok) return;
+    try {
+      await apiJson("/api/auth/login", { method: "POST", body: JSON.stringify({ token: tok }) });
+      $("wm-auth-input").value = "";
+      toast("Admin access unlocked.");
+      await refreshStatus();
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+  $("btn-wm-lock")?.addEventListener("click", async () => {
+    await apiJson("/api/auth/logout", { method: "POST" }).catch(() => {});
+    toast("Admin access locked.");
+    await refreshStatus();
+  });
+
+  // Dropzone + file inputs
+  const dz = $("wm-dropzone");
+  const fileInp = $("wm-file-input");
+  if (dz && fileInp) {
+    const openPicker = () => {
+      if (dz.classList.contains("disabled")) {
+        toast("Unlock admin access above to upload checkpoints.", true);
+        $("wm-auth-input")?.focus();
+        return;
+      }
+      fileInp.value = "";
+      fileInp.click();
+    };
+    dz.addEventListener("click", openPicker);
+    dz.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openPicker(); }
+    });
+    dz.addEventListener("dragover", (e) => { e.preventDefault(); if (!dz.classList.contains("disabled")) dz.classList.add("dragover"); });
+    dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
+    dz.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dz.classList.remove("dragover");
+      handleWeightFiles(e.dataTransfer?.files);
+    });
+    fileInp.addEventListener("change", () => handleWeightFiles(fileInp.files));
+  }
+  $("btn-wm-cancel-upload")?.addEventListener("click", () => {
+    if (APP.uploadXhr) APP.uploadXhr.abort();
+  });
+  $("wm-asset-file-input")?.addEventListener("change", () => {
+    const f = $("wm-asset-file-input").files?.[0];
+    if (f && APP.pendingAssetKey) uploadAssetFile(APP.pendingAssetKey, f);
+  });
+  $("btn-copy-cli")?.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText($("wm-cli-cmd").textContent);
+      toast("Copied export & push command.");
+    } catch {
+      toast("Select & copy the command manually.", true);
+    }
+  });
+
+  // Live 1s countdown ticker + 20s background status resync (catches idle auto-unload!)
+  setInterval(() => {
+    if (document.visibilityState === "visible") renderRuntimeIndicators();
+  }, 1000);
+  setInterval(() => {
+    if (document.visibilityState === "visible" && !APP.generating && !APP.uploadXhr) {
+      refreshStatus(true);
+    }
+  }, 20000);
   if (isPhoneViewport()) {
     $("sampler-details")?.removeAttribute("open");
     $("saved-box")?.removeAttribute("open");
@@ -1957,13 +2976,20 @@ async function init() {
   $("btn-trace").onclick = () => runTrace();
   $("btn-run-dla").onclick = runDla;
   $("btn-run-pairs").onclick = runAllPairs;
+  $("btn-run-char").onclick = runAllCharPairs;
   $("btn-pairs-show-all").onclick = () => {
     APP.pairsAxisFilter = null;
-    document.querySelectorAll(".axis-card").forEach((x) => x.classList.remove("active"));
+    document.querySelectorAll("#pairs-axes .axis-card").forEach((x) => x.classList.remove("active"));
     renderPairsTable();
+  };
+  $("btn-char-show-all").onclick = () => {
+    APP.charAxisFilter = null;
+    document.querySelectorAll("#char-axes .axis-card").forEach((x) => x.classList.remove("active"));
+    renderCharTable();
   };
   $("btn-run-suite").onclick = () => runOpenProbes(APP.activeOpenSuite, null);
   $("btn-run-vibe-all").onclick = () => runVibe(null, true);
+  $("btn-run-dialogue-all").onclick = () => runDialogue(null);
   $("btn-eval-512").onclick = () => runLiveEval("ev512");
   $("btn-eval-2048").onclick = () => runLiveEval("ev2048");
   $("btn-reload-gates").onclick = loadGatesAnatomy;
@@ -1999,8 +3025,12 @@ async function init() {
 
     renderPairsRefChart(catalog.references, null);
     renderPairsTable();
+    renderCharStages(null);
+    renderCharAxes(null);
+    renderCharTable();
     renderOpenSuite();
     renderVibeCards();
+    renderDialogueCards();
     renderColorLegend();
   } catch (e) {
     toast(`Init error: ${e.message}`, true);

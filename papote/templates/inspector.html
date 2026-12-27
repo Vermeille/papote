@@ -9,7 +9,7 @@
 <body>
   <header class="topbar" id="topbar">
     <div class="brand">
-      <span class="brand-dot"></span>
+      <span id="brand-dot" class="brand-dot state-empty" title="Runtime state"></span>
       <span class="brand-title">PAPOTE</span>
       <span class="brand-sub">MODEL INSPECTOR</span>
     </div>
@@ -18,24 +18,38 @@
       <button id="btn-mobile-ckpt" class="btn btn-sm btn-secondary" type="button" aria-expanded="false" aria-controls="ckpt-bar">
         <span id="mobile-model-lbl">Model</span> <span class="caret">▾</span>
       </button>
+      <button id="btn-mobile-weights" class="btn btn-sm btn-secondary" type="button" title="Weights &amp; Runtime Manager">
+        Weights <span id="mobile-weights-count" class="count-badge">0</span>
+      </button>
     </div>
 
     <div class="ckpt-bar" id="ckpt-bar">
-      <select id="ckpt-select" title="Discovered local checkpoints"></select>
-      <input id="ckpt-custom" type="text" placeholder="or custom path (.pt / .pth)..." />
-      <select id="device-select" title="Target device">
+      <select id="ckpt-select" title="Installed checkpoints"></select>
+      <input id="ckpt-custom" type="text" placeholder="or custom path (.safetensors / .pt)..." />
+      <select id="device-select" title="Target device &amp; precision">
         <option value="auto">auto</option>
         <option value="cuda">cuda</option>
-        <option value="cpu">cpu</option>
+        <option value="cpu-bf16">cpu (bf16)</option>
+        <option value="cpu-fp32">cpu (fp32)</option>
       </select>
       <button id="btn-load-ckpt" class="btn btn-primary">Load</button>
+      <button id="btn-quick-sleep" class="btn btn-ghost hidden" type="button" title="Unload model to free RAM (auto-wakes on next use)">☾</button>
     </div>
 
     <div id="model-pills" class="pill-strip">
       <span class="pill pill-muted">No model loaded</span>
     </div>
 
-    <div class="topbar-theme">
+    <div class="topbar-actions">
+      <button id="runtime-pill" class="runtime-pill state-empty" type="button" title="Memory &amp; idle auto-sleep status — click to manage">
+        <span class="rt-dot"></span>
+        <span id="runtime-pill-text">RAM —</span>
+      </button>
+      <button id="btn-open-weights" class="btn btn-secondary btn-weights" type="button" title="Weights &amp; Assets Manager (shortcut: W)">
+        <span id="weights-lock-icon" class="lock-icon hidden" aria-hidden="true"></span>
+        <span>Weights</span>
+        <span id="weights-count-badge" class="count-badge">0</span>
+      </button>
       <button id="btn-theme" class="btn btn-ghost" title="Toggle Dark Lab / Light Editorial theme">☀</button>
     </div>
   </header>
@@ -50,6 +64,20 @@
   </nav>
 
   <main class="workspace">
+    <!-- Empty-state onboarding when no checkpoints are installed yet -->
+    <div id="empty-weights-banner" class="panel empty-weights-banner hidden">
+      <div class="ew-copy">
+        <div class="ew-title">No model checkpoints installed yet</div>
+        <div class="ew-desc">
+          Upload a self-contained <code>.safetensors</code> checkpoint (recommended — zero-pickle, instant mmap, BPE bundled)
+          or a weights-only <code>.pt</code> snapshot to start generating, tracing attention, and running Soul Probes.
+        </div>
+      </div>
+      <div class="ew-actions">
+        <button id="btn-empty-open-weights" class="btn btn-primary" type="button">Upload Checkpoint →</button>
+      </div>
+    </div>
+
     <!-- =================================================================== -->
     <!-- TAB 1: GENERATE & TOKEN X-RAY                                       -->
     <!-- =================================================================== -->
@@ -350,11 +378,14 @@
       <div class="panel subtab-bar">
         <div class="seg-group" id="probe-subtabs">
           <button class="seg active" data-psub="pairs">40 Minimal Pairs (Log-Prob)</button>
+          <button class="seg" data-psub="char">80 Chat &amp; Turn Pairs (2×2)</button>
           <button class="seg" data-psub="open">60 Open-Ended Probes</button>
-          <button class="seg" data-psub="vibe">8 Vibe Scenes + 2 Greedy Anti-Loop</button>
+          <button class="seg" data-psub="vibe">8 Vibe Scenes + 2 Greedy</button>
+          <button class="seg" data-psub="dialogue">8 Multi-Turn Dialogues</button>
         </div>
         <div id="probe-sub-actions">
           <button id="btn-run-pairs" class="btn btn-primary">Run All 40 Minimal Pairs</button>
+          <button id="btn-run-char" class="btn btn-primary hidden">Run All 80 Chat &amp; Turn Pairs</button>
         </div>
       </div>
 
@@ -390,7 +421,42 @@
         </div>
       </div>
 
-      <!-- Sub-panel B: 60 Open-Ended Probes -->
+      <!-- Sub-panel B: 80 Counterbalanced 2x2 Chat & Turn-Tracking Pairs -->
+      <div id="psub-char" class="psub-panel">
+        <div id="char-verdict-banner" class="panel verdict-banner hidden"></div>
+        <div id="char-kpis" class="kpi-strip panel hidden"></div>
+
+        <div class="two-col">
+          <div class="panel">
+            <div class="panel-head"><h2>3-Stage Chat-Readiness Ladder (2×2 Counterbalanced)</h2></div>
+            <div id="char-stages" class="stage-list">
+              <div class="empty-hint">Click <strong>Run All 80 Chat &amp; Turn Pairs</strong> to score Stage 1 (Turn Mechanics), Stage 2 (2-Character Binding &amp; Attribution), and Stage 3 (Parity, Deixis &amp; Epistemic Split).</div>
+            </div>
+          </div>
+          <div class="panel">
+            <div class="panel-head"><h2>Per-Axis Breakdown (Click Axis to Filter)</h2></div>
+            <div id="char-axes" class="axis-grid"></div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2>All 80 Counterbalanced 2×2 Character &amp; Turn Pairs (160 Queries)</h2>
+            <div class="btn-row-inline">
+              <span id="char-filter-lbl" class="pill pill-muted">Showing: All 80</span>
+              <button id="btn-char-show-all" class="btn btn-sm btn-ghost">Show All</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table id="char-table" class="data-table">
+              <thead><tr><th>Status</th><th>Axis</th><th>Counterbalanced Pair (A ↔ B)</th><th>mA / mB</th><th>Δ / skew</th><th>Action</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- Sub-panel C: 60 Open-Ended Probes -->
       <div id="psub-open" class="psub-panel">
         <div class="panel">
           <div class="panel-head">
@@ -417,12 +483,31 @@
           <div id="vibe-cards" class="probe-cards"></div>
         </div>
       </div>
+
+      <!-- Sub-panel E: 8 Live Multi-Turn "Nom :" Dialogues -->
+      <div id="psub-dialogue" class="psub-panel">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Multi-Turn 2-Character <code>Nom :</code> Dialogue Rollouts</h2>
+            <div class="btn-row-inline">
+              <button id="btn-run-dialogue-all" class="btn btn-primary">Run All 8 Multi-Turn Dialogues</button>
+            </div>
+          </div>
+          <div id="dialogue-summary" class="kpi-strip hidden"></div>
+          <div id="dialogue-cards" class="probe-cards"></div>
+        </div>
+      </div>
     </section>
 
     <!-- =================================================================== -->
     <!-- TAB 5: MODEL ANATOMY & EVAL                                         -->
     <!-- =================================================================== -->
     <section id="tab-anatomy" class="tab-panel">
+      <div id="eval-assets-banner" class="panel asset-notice hidden">
+        <div class="asset-notice-text" id="eval-assets-notice-text"></div>
+        <button id="btn-open-assets-from-eval" class="btn btn-sm btn-secondary" type="button">Manage Eval Assets →</button>
+      </div>
+
       <div class="panel">
         <div class="panel-head">
           <h2>Live Canonical French BPB &amp; Calibration Evaluator</h2>
@@ -481,6 +566,138 @@
       </div>
     </section>
   </main>
+
+  <!-- ===================================================================== -->
+  <!-- WEIGHTS, ASSETS & RUNTIME MANAGER SLIDE-OVER DRAWER                   -->
+  <!-- ===================================================================== -->
+  <div id="weights-backdrop" class="wm-backdrop" aria-hidden="true"></div>
+  <aside id="weights-drawer" class="wm-drawer" role="dialog" aria-modal="true" aria-labelledby="wm-title" aria-hidden="true">
+    <div class="wm-header">
+      <div class="wm-title-group">
+        <h2 id="wm-title">Weights &amp; Runtime</h2>
+        <span id="wm-state-pill" class="pill pill-muted">—</span>
+      </div>
+      <button id="btn-close-weights" class="btn btn-sm btn-ghost" type="button" aria-label="Close weights manager">✕</button>
+    </div>
+
+    <div class="wm-body">
+      <!-- 1. Live Memory & Idle Auto-Sleep -->
+      <section class="wm-section">
+        <div class="wm-sec-head">
+          <h3>Memory &amp; Auto-Sleep</h3>
+          <span id="wm-ram-summary" class="mono-sm muted">—</span>
+        </div>
+        <div class="wm-meter">
+          <div id="wm-ram-fill" class="wm-meter-fill" style="width:0%"></div>
+        </div>
+        <div id="wm-ram-meta" class="wm-ram-meta"></div>
+
+        <div id="wm-idle-bar-wrap" class="wm-idle-wrap">
+          <div class="wm-idle-row">
+            <span id="wm-idle-text" class="muted">—</span>
+            <button id="btn-wm-sleep" class="btn btn-sm btn-secondary" type="button">Sleep Now</button>
+          </div>
+          <div class="wm-meter wm-meter-thin">
+            <div id="wm-idle-fill" class="wm-meter-fill wm-fill-violet" style="width:0%"></div>
+          </div>
+        </div>
+
+        <div class="wm-idle-presets">
+          <span class="muted">Auto-unload idle after:</span>
+          <div class="seg-group" id="wm-idle-group">
+            <button class="seg" data-idle="120" type="button">2m</button>
+            <button class="seg" data-idle="300" type="button">5m</button>
+            <button class="seg" data-idle="600" type="button">10m</button>
+            <button class="seg" data-idle="1800" type="button">30m</button>
+            <button class="seg" data-idle="0" type="button">Off</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. Admin Unlock Bar (visible only when PAPOTE_ADMIN_TOKEN is configured) -->
+      <section id="wm-auth-section" class="wm-section wm-auth-section hidden">
+        <div id="wm-auth-locked" class="wm-auth-locked">
+          <div class="wm-auth-note">
+            <strong>Read-only mode</strong> · Enter admin token to upload, rename, delete, or sleep models.
+          </div>
+          <form id="wm-auth-form" class="wm-auth-form">
+            <input id="wm-auth-input" type="password" autocomplete="current-password" placeholder="Admin token..." />
+            <button id="btn-wm-unlock" class="btn btn-primary btn-sm" type="submit">Unlock</button>
+          </form>
+        </div>
+        <div id="wm-auth-unlocked" class="wm-auth-unlocked hidden">
+          <div class="wm-auth-unlocked-row">
+            <span class="pill pill-good">Admin Unlocked</span>
+            <button id="btn-wm-lock" class="btn btn-sm btn-ghost" type="button">Lock</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. Upload Dropzone -->
+      <section class="wm-section" id="wm-upload-section">
+        <div class="wm-sec-head">
+          <h3>Upload Checkpoint</h3>
+          <span id="wm-format-hint" class="mono-sm muted">.safetensors · .pt</span>
+        </div>
+
+        <div id="wm-dropzone" class="wm-dropzone" tabindex="0" role="button" aria-label="Upload checkpoint file">
+          <input id="wm-file-input" type="file" class="hidden" accept=".safetensors,.pt,.pth" multiple />
+          <div class="wm-dz-icon" aria-hidden="true">⬆</div>
+          <div class="wm-dz-title">Drop <code>.safetensors</code> or <code>.pt</code> checkpoint here</div>
+          <div class="wm-dz-sub">or click to browse · streamed directly to disk (~1 MB RAM)</div>
+          <div class="wm-dz-pills">
+            <span class="pill pill-good">safetensors · zero-pickle · ~50ms wake</span>
+            <span id="wm-max-upload-pill" class="pill pill-muted">max 2048 MB</span>
+          </div>
+        </div>
+
+        <div class="wm-upload-opts">
+          <label class="check-row"><input id="chk-wm-autoload" type="checkbox" checked /> Load immediately after upload</label>
+        </div>
+
+        <div id="wm-upload-progress" class="wm-progress-card hidden">
+          <div class="wm-prog-head">
+            <strong id="wm-prog-name">—</strong>
+            <button id="btn-wm-cancel-upload" class="btn btn-sm btn-danger" type="button">Cancel</button>
+          </div>
+          <div class="wm-meter">
+            <div id="wm-prog-fill" class="wm-meter-fill" style="width:0%"></div>
+          </div>
+          <div id="wm-prog-stats" class="mono-sm muted">—</div>
+        </div>
+
+        <details class="wm-cli-box">
+          <summary>Export &amp; push from CLI (converts <code>.pt</code>/<code>.pth</code> → self-contained <code>.safetensors</code>)</summary>
+          <div class="wm-cli-inner">
+            <pre id="wm-cli-cmd" class="wm-code"></pre>
+            <button id="btn-copy-cli" class="btn btn-sm btn-secondary" type="button">Copy command</button>
+          </div>
+        </details>
+      </section>
+
+      <!-- 4. Checkpoint Library -->
+      <section class="wm-section">
+        <div class="wm-sec-head">
+          <h3>Checkpoints (<span id="wm-ckpt-count">0</span>)</h3>
+          <span id="wm-storage-meta" class="mono-sm muted">—</span>
+        </div>
+        <div id="wm-ckpt-list" class="wm-list"></div>
+      </section>
+
+      <!-- 5. Optional Benchmark & Tokenizer Assets -->
+      <section class="wm-section" id="wm-assets-section">
+        <div class="wm-sec-head">
+          <h3>Optional Eval &amp; Tokenizer Assets</h3>
+          <span class="mono-sm muted">Zero hard dependency</span>
+        </div>
+        <p class="wm-sec-note">
+          Self-contained <code>.safetensors</code> checkpoints run without any external files. Upload these optional assets to unlock Tab 5 live BPB / Norms / RoPE diagnostics and <code>nw4%</code> metrics.
+        </p>
+        <input id="wm-asset-file-input" type="file" class="hidden" />
+        <div id="wm-assets-list" class="wm-assets-list"></div>
+      </section>
+    </div>
+  </aside>
 
   <script src="{{ url_for('static', filename='inspector.js') }}"></script>
 </body>

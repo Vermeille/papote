@@ -1985,8 +1985,15 @@ def audit_prompts(bpe: BPE | None = None) -> None:
         assert sc.char_a != sc.char_b
 
 
-def load_french_lexicon(path: Path = DEFAULT_LEXICON) -> set[str]:
-    if not path.is_file():
+def load_french_lexicon(path: Path | None = None) -> set[str]:
+    if path is None:
+        from papote.paths import resolve_asset
+
+        resolved = resolve_asset("lexicon")
+        if resolved is None:
+            return set()
+        path = resolved
+    elif not path.is_file():
         return set()
     return set(json.loads(path.read_text(encoding="utf-8")))
 
