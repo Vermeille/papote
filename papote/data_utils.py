@@ -528,7 +528,6 @@ class SeqWeightedLoss(torch.nn.Module):
         return self.from_loss(loss, mask)
 
 
-@torch.jit.script
 def binary_entropy(logits, labels, reduction: str):
     # make one hot from labels
     labels = torch.zeros_like(logits).scatter_(1, labels.unsqueeze(1), 1.0)

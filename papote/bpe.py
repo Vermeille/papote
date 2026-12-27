@@ -1,46 +1,78 @@
+import json
 import os
-from tokenizers import ByteLevelBPETokenizer, Tokenizer
-from papote.utils import txt_extensions
+from tokenizers import Tokenizer, decoders, models, normalizers, pre_tokenizers
 import torch
+
+from papote.utils import txt_extensions
+
+try:
+    from tokenizers import ByteLevelBPETokenizer
+except ImportError:  # tokenizers >= 1.0 removed the legacy high-level wrapper
+    ByteLevelBPETokenizer = None
+
+
+def _new_empty_byte_bpe():
+    if ByteLevelBPETokenizer is not None:
+        return ByteLevelBPETokenizer(unicode_normalizer="nfkc")
+    tok = Tokenizer(models.BPE())
+    tok.normalizer = normalizers.NFKC()
+    tok.pre_tokenizer = pre_tokenizers.ByteLevel()
+    tok.decoder = decoders.ByteLevel()
+    return tok
 
 
 class BPE:
     def __init__(self, tokenizer=None):
-        self.tokenizer = tokenizer if tokenizer is not None else ByteLevelBPETokenizer(unicode_normalizer="nfkc")
+        self.tokenizer = tokenizer if tokenizer is not None else _new_empty_byte_bpe()
+        self._compiled = None
         self.specials = {}
+
+    def _backend(self):
+        """Return a runnable tokenizer backend across tokenizers 0.x and 1.x."""
+        if hasattr(self.tokenizer, "compile"):
+            if self._compiled is None:
+                self._compiled = self.tokenizer.compile()
+            return self._compiled
+        return self.tokenizer
 
     @property
     def vocab(self):
-        return self.tokenizer.get_vocab()
+        return self._backend().get_vocab()
 
     def vocab_size(self) -> int:
-        return int(self.tokenizer.get_vocab_size())
+        return int(self._backend().get_vocab_size())
 
     @staticmethod
     def load(directory):
         return BPE(tokenizer=Tokenizer.from_file(directory))
 
     def tokenize(self, text):
-        ids = self.tokenizer.encode(text).ids
-        return self.tokenizer.decode_batch([[i] for i in ids])
+        be = self._backend()
+        ids = be.encode(text).ids
+        if hasattr(be, "decode_batch"):
+            return be.decode_batch([[i] for i in ids])
+        return [be.decode([i]) for i in ids]
 
     def encode_text(self, text):
-        return self.tokenizer.encode(text).ids
+        return self._backend().encode(text).ids
 
     def decode_text(self, ids, separator=None):
         if isinstance(ids, torch.Tensor):
             ids = ids.tolist()
-
+        be = self._backend()
         if separator is None:
-            return self.tokenizer.decode(ids)
-        else:
-            tokens = [self.tokenizer.decode([i]) for i in ids]
-            return separator.join(tokens)
+            return be.decode(ids)
+        tokens = [be.decode([i]) for i in ids]
+        return separator.join(tokens)
 
     def token_byte_lengths(self):
         """Return source byte counts by token ID, with zero for special tokens."""
-        vocab = self.vocab
-        added_tokens = self.tokenizer.get_added_tokens_decoder()
+        be = self._backend()
+        vocab = be.get_vocab()
+        if hasattr(be, "added_tokens"):
+            added_tokens = be.added_tokens
+        else:
+            added_tokens = be.get_added_tokens_decoder()
         lengths = [0] * len(vocab)
         for token, token_id in vocab.items():
             if token_id in added_tokens:
@@ -61,24 +93,21 @@ class BPE:
         return BPE(tokenizer=Tokenizer.from_str(data))
 
     def state_dict(self):
-        import json
-
         return json.loads(self.tokenizer.to_str())
 
     def load_state_dict(self, state_dict):
-        import json
-
         self.tokenizer = Tokenizer.from_str(json.dumps(state_dict))
+        self._compiled = None
 
     def save(self, directory):
         self.tokenizer.save(directory)
 
     def learn(self, directory, target_vocab_size=4096, min_frequency=2):
-        """
-        Mimics the custom BPE.learn() API.
-        Gathers all files in the given directory (recursively) and trains the tokenizer.
-        The extra parameters (simultaneous_merges, num_threads, merge_all) are ignored.
-        """
+        """Train a Byte-Level BPE tokenizer on all text files under ``directory``."""
+        if not hasattr(self.tokenizer, "train"):
+            raise RuntimeError(
+                "BPE.learn() requires tokenizers < 1.0 (ByteLevelBPETokenizer.train was removed in tokenizers 1.x)."
+            )
         files = []
         for root, _, filenames in os.walk(directory):
             for file in filenames:
@@ -86,7 +115,6 @@ class BPE:
                     print(f"Skipping {file} as it is not a text file.")
                     continue
                 files.append(os.path.join(root, file))
-        # Use a default list of special tokens similar to your original code.
         default_specials = [
             "<|NUL|>",
             "<|SOH|>",
@@ -108,17 +136,20 @@ class BPE:
             min_frequency=min_frequency,
             special_tokens=default_specials,
         )
-        # Record the special token ids into our own dictionary.
+        self._compiled = None
+        vocab = self.vocab
         for token in default_specials:
-            self.specials[token] = self.tokenizer.get_vocab().get(token, None)
+            self.specials[token] = vocab.get(token, None)
 
     def token_to_id(self, token):
-        return self.tokenizer.get_vocab().get(token, None)
+        be = self._backend()
+        if hasattr(be, "token_to_id"):
+            return be.token_to_id(token)
+        return be.get_vocab().get(token, None)
 
     def add_special(self, special: str):
-        """
-        Adds a special token.
-        """
-        if special not in self.tokenizer.get_vocab():
+        """Add a special token if not already present."""
+        if self.token_to_id(special) is None:
             self.tokenizer.add_special_tokens([special])
-        self.specials[special] = self.tokenizer.get_vocab()[special]
+            self._compiled = None
+        self.specials[special] = self.token_to_id(special)

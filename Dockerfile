@@ -27,7 +27,7 @@ RUN pip install --no-cache-dir \
 RUN pip install --no-cache-dir \
         numpy \
         safetensors \
-        "tokenizers>=0.20,<1" \
+        "tokenizers" \
         ftfy \
         flask \
         flask-socketio \
