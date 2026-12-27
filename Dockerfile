@@ -18,14 +18,16 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-# Install CPU-only PyTorch (--index-url guarantees zero CUDA wheels) + lean Inspector runtime deps
+# Install CPU-only PyTorch (--index-url guarantees zero CUDA wheels) in its own cached layer
 RUN pip install --no-cache-dir \
         --index-url https://download.pytorch.org/whl/cpu \
-        "torch>=2.14,<3" \
-    && pip install --no-cache-dir \
+        "torch>=2.14,<3"
+
+# Install lean Inspector runtime deps (no torchelie / trackio / torchvision)
+RUN pip install --no-cache-dir \
         numpy \
         safetensors \
-        tokenizers \
+        "tokenizers>=0.20,<1" \
         ftfy \
         flask \
         flask-socketio \

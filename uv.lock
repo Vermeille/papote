@@ -1047,7 +1047,7 @@ requires-dist = [
     { name = "ftfy" },
     { name = "pytest" },
     { name = "safetensors", specifier = ">=0.8.0" },
-    { name = "tokenizers" },
+    { name = "tokenizers", specifier = ">=0.20,<1" },
     { name = "torch", specifier = ">=2.14" },
     { name = "torchelie", git = "https://github.com/Vermeille/Torchelie.git?rev=51878f8477f52fc7a667eca1ce86d543835971fe" },
     { name = "torchvision" },

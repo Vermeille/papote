@@ -5,8 +5,8 @@ import torch
 
 
 class BPE:
-    def __init__(self):
-        self.tokenizer = ByteLevelBPETokenizer(unicode_normalizer="nfkc")
+    def __init__(self, tokenizer=None):
+        self.tokenizer = tokenizer if tokenizer is not None else ByteLevelBPETokenizer(unicode_normalizer="nfkc")
         self.specials = {}
 
     @property
@@ -18,9 +18,7 @@ class BPE:
 
     @staticmethod
     def load(directory):
-        self = BPE()
-        self.tokenizer = Tokenizer.from_file(directory)
-        return self
+        return BPE(tokenizer=Tokenizer.from_file(directory))
 
     def tokenize(self, text):
         ids = self.tokenizer.encode(text).ids
@@ -60,9 +58,7 @@ class BPE:
 
     @staticmethod
     def from_json_str(data: str) -> "BPE":
-        self = BPE()
-        self.tokenizer = Tokenizer.from_str(data)
-        return self
+        return BPE(tokenizer=Tokenizer.from_str(data))
 
     def state_dict(self):
         import json

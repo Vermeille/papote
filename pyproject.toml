@@ -8,7 +8,7 @@ dependencies = [
     "torch>=2.14",
     "torchvision",
     "torchelie",
-    "tokenizers",
+    "tokenizers>=0.20,<1",
     "tqdm",
     "ftfy",
     "flask",
