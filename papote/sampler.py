@@ -196,8 +196,13 @@ class Sampler:
         model = self.model
         bpe = self.bpe
 
-        kv_cache = None  #[]
         rank = next(model.parameters()).device
+        ctx_len = int(self.ctx_len)
+        cache = (
+            model.make_kv_cache(1, max_seq_len=ctx_len, device=rank)
+            if hasattr(model, "make_kv_cache")
+            else None
+        )
         model.eval()
         prompt = NFKC()(prompt)
         encoded = bpe.encode_text(prompt)
@@ -206,16 +211,17 @@ class Sampler:
             while not self.stopping_criterion(encoded):
                 encoded = self.prompt_processor(encoded)
 
-                prompt = torch.tensor(encoded[-self.ctx_len:],
-                                      dtype=torch.long)
+                win = encoded[-ctx_len:]
+                prompt_t = torch.tensor(win, dtype=torch.long)
 
-                logits = F.log_softmax(
-                    model((prompt[None]).to(rank), kv_cache)[0][-1].float().cpu(),
-                    dim=-1,
-                )
+                if cache is not None:
+                    raw_lg = cache.step_window(model, win, last_only=True)[0, 0].float().cpu()
+                else:
+                    raw_lg = model((prompt_t[None]).to(rank), None)[0][-1].float().cpu()
+                logits = F.log_softmax(raw_lg, dim=-1)
                 idx = torch.arange(logits.shape[-1])
 
-                cfg_logits, idx = self.logits_policy(logits, idx, prompt)
+                cfg_logits, idx = self.logits_policy(logits, idx, prompt_t)
 
                 probs = F.softmax(cfg_logits, dim=-1)
                 next_idx = torch.multinomial(probs, 1).item()
@@ -229,7 +235,7 @@ class Sampler:
 
     @torch.no_grad()
     def sample_batch(self, prompts: List[str]) -> List[str]:
-        """Generate continuations for multiple prompts in batched model forwards."""
+        """Generate continuations for multiple prompts in batched KV+Canon-cached forwards."""
         if not prompts:
             return []
         if len(prompts) == 1:
@@ -239,13 +245,94 @@ class Sampler:
         bpe = self.bpe
         nfkc = NFKC()
         encoded_list = [bpe.encode_text(nfkc(p)) for p in prompts]
-        # Fall back to sequential sampling if prompts start with unequal lengths.
-        if len({len(e) for e in encoded_list}) != 1:
-            return [self.sample(p) for p in prompts]
 
         device = next(model.parameters()).device
         ctx_len = int(self.ctx_len)
         model.eval()
+
+        # Fast left-padded KV+Canon-cached batched path when prompt_processor is passthrough
+        if hasattr(model, "make_kv_cache") and isinstance(self.prompt_processor, PromptPassthrough):
+            active = [i for i, enc in enumerate(encoded_list) if not self.stopping_criterion(enc)]
+            if not active:
+                return [bpe.decode_text(enc) for enc in encoded_list]
+
+            # Left-pad active prompts to max prompt length (clamped to ctx_len - 1)
+            pad_id = bpe.token_to_id("<|EOT|>")
+            if pad_id is None:
+                pad_id = 0
+            wins = [encoded_list[i][-(ctx_len - 1) :] if ctx_len > 1 else encoded_list[i][-1:] for i in active]
+            max_p = max(len(w) for w in wins)
+            bsz = len(active)
+            x_pref = torch.full((bsz, max_p), pad_id, dtype=torch.long, device=device)
+            am_pref = torch.zeros((bsz, max_p), dtype=torch.bool, device=device)
+            for row, w in enumerate(wins):
+                x_pref[row, max_p - len(w) :] = torch.tensor(w, dtype=torch.long, device=device)
+                am_pref[row, max_p - len(w) :] = True
+
+            cache = model.make_kv_cache(bsz, max_seq_len=ctx_len, device=device)
+            use_pad_mask = not bool(am_pref.all().item())
+            batch_logits = F.log_softmax(
+                model(
+                    x_pref,
+                    kv_cache=cache,
+                    last_only=True,
+                    attention_mask=am_pref if use_pad_mask else None,
+                )[:, 0, :].float(),
+                dim=-1,
+            ).cpu()
+
+            done = [False] * bsz
+            while True:
+                next_ids = [pad_id] * bsz
+                any_active = False
+                for row, i in enumerate(active):
+                    if done[row]:
+                        continue
+                    win_t = torch.tensor(encoded_list[i][-ctx_len:], dtype=torch.long)
+                    logits = batch_logits[row]
+                    idx = torch.arange(logits.shape[-1])
+                    cfg_logits, idx = self.logits_policy(logits, idx, win_t)
+                    probs = F.softmax(cfg_logits, dim=-1)
+                    nxt = int(idx[torch.multinomial(probs, 1).item()].item())
+                    encoded_list[i].append(nxt)
+                    next_ids[row] = nxt
+                    if self.stopping_criterion(encoded_list[i]):
+                        done[row] = True
+                    else:
+                        any_active = True
+
+                if not any_active:
+                    break
+                if cache.seq_len >= ctx_len:
+                    # Roll over any unfinished rows cleanly with single-stream cached sampler
+                    for row, i in enumerate(active):
+                        if not done[row]:
+                            row_cache = model.make_kv_cache(1, max_seq_len=ctx_len, device=device)
+                            while not self.stopping_criterion(encoded_list[i]):
+                                win = encoded_list[i][-ctx_len:]
+                                win_t = torch.tensor(win, dtype=torch.long)
+                                lg = F.log_softmax(
+                                    row_cache.step_window(model, win, last_only=True)[0, 0].float().cpu(),
+                                    dim=-1,
+                                )
+                                idx = torch.arange(lg.shape[-1])
+                                cfg_logits, idx = self.logits_policy(lg, idx, win_t)
+                                probs = F.softmax(cfg_logits, dim=-1)
+                                encoded_list[i].append(int(idx[torch.multinomial(probs, 1).item()].item()))
+                    break
+
+                nxt_t = torch.tensor(next_ids, dtype=torch.long, device=device).unsqueeze(1)
+                batch_logits = F.log_softmax(
+                    model(nxt_t, kv_cache=cache, last_only=True)[:, 0, :].float(),
+                    dim=-1,
+                ).cpu()
+
+            return [bpe.decode_text(enc) for enc in encoded_list]
+
+        # Fall back to sequential sampling if prompts start with unequal lengths or custom prompt_processor.
+        if len({len(e) for e in encoded_list}) != 1:
+            return [self.sample(p) for p in prompts]
+
         active = [
             i for i, enc in enumerate(encoded_list)
             if not self.stopping_criterion(enc)
@@ -298,6 +385,11 @@ class PromptCFG:
         self.cfg = cfg
         self.device = next(model.parameters()).device
         self.bpe = bpe
+        self._u_cache = (
+            model.make_kv_cache(1, device=self.device)
+            if hasattr(model, "make_kv_cache")
+            else None
+        )
 
     @staticmethod
     def list_startswith(l, prefix):
@@ -308,6 +400,8 @@ class PromptCFG:
         # Detect if the prompt has changed (new sampling run)
         if len(prompt) < self.prev_len:
             self.prompt = list(prompt)
+            if self._u_cache is not None:
+                self._u_cache.reset()
         self.prev_len = len(prompt)
         # Remove the saved prompt from the beginning of the current prompt
         # Warning: we have to account for the fact that the prompt may start to
@@ -322,9 +416,13 @@ class PromptCFG:
         if len(prompt) <= 3:
             return logits, idx
 
-        unconditional_logits = F.log_softmax(self.model(prompt[None].to(
-            self.device))[0][-1].float().cpu(),
-                                             dim=-1)
+        if self._u_cache is not None:
+            u_raw = self._u_cache.step_window(
+                self.model, [int(t) for t in prompt.tolist()], last_only=True
+            )[0, 0].float().cpu()
+        else:
+            u_raw = self.model(prompt[None].to(self.device))[0][-1].float().cpu()
+        unconditional_logits = F.log_softmax(u_raw, dim=-1)
 
         cond_logits = F.log_softmax(logits, dim=-1)
         cfg_logits = self.cfg * cond_logits + (1 -

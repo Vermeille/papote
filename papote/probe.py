@@ -2126,11 +2126,19 @@ def generate_continuation(
     p_len = len(ids)
     gen = torch.Generator(device=device).manual_seed(seed)
     amp_ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16) if device.type == "cuda" else nullcontext()
+    cache = (
+        model.make_kv_cache(1, max_seq_len=ctx, device=device)
+        if hasattr(model, "make_kv_cache")
+        else None
+    )
 
     for _ in range(max_new_tokens):
-        x = torch.tensor([ids[-ctx:]], dtype=torch.long, device=device)
         with amp_ctx:
-            logits = model(x)[:, -1, :].squeeze(0).float()
+            if cache is not None:
+                logits = cache.step_window(model, ids[-ctx:], last_only=True)[0, 0].float()
+            else:
+                x = torch.tensor([ids[-ctx:]], dtype=torch.long, device=device)
+                logits = model(x)[:, -1, :].squeeze(0).float()
         if temperature <= 0.0:
             nxt = int(logits.argmax().item())
         else:

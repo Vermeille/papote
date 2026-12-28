@@ -389,13 +389,17 @@ def stream_generate_rich(
     gen.manual_seed(used_seed)
     amp_ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16) if device.type == "cuda" else nullcontext()
 
-    # 1. Score the entire prompt in one forward pass so every prompt token is inspectable!
+    # 1. Score the entire prompt in one KV+Canon-cached forward pass so every prompt token is inspectable
+    #    AND generation step 0 reuses the cached prompt prefix without re-prefilling!
+    cache = model.make_kv_cache(1, max_seq_len=ctx, device=device)
+    u_cache = model.make_kv_cache(1, max_seq_len=ctx, device=device) if cfg != 1.0 else None
     prompt_tokens_meta = []
     if len(ids) >= 2:
         win = ids[-ctx:]
         x = torch.tensor([win[:-1]], dtype=torch.long, device=device)
         with amp_ctx:
-            lg_all = model(x)[0].float().cpu()  # (L-1, V)
+            lg_all = model(x, kv_cache=cache)[0].float().cpu()  # (L-1, V)
+        cache.mark_cached_tokens(win[:-1])
         log_p_all = F.log_softmax(lg_all, dim=-1)
         p_all = log_p_all.exp()
         ent_all = -(p_all * log_p_all).sum(dim=-1) / LN2
@@ -472,17 +476,16 @@ def stream_generate_rich(
             stopped_reason = "stopped"
             break
         win = ids[-ctx:]
-        x = torch.tensor([win], dtype=torch.long, device=device)
         with amp_ctx:
-            raw_logits = model(x)[0, -1, :].float().cpu()
+            raw_logits = cache.step_window(model, win, last_only=True)[0, 0].float().cpu()
 
-        # Optional Prompt CFG (blending conditional with unconditional continuation)
+        # Optional Prompt CFG (blending conditional with unconditional continuation, both KV-cached)
         eff_logits = raw_logits
         if cfg != 1.0 and len(gen_ids) >= 3:
             u_win = ([soh] if has_soh else []) + gen_ids[-(ctx - 1) :]
-            ux = torch.tensor([u_win], dtype=torch.long, device=device)
             with amp_ctx:
-                u_logits = model(ux)[0, -1, :].float().cpu()
+                assert u_cache is not None
+                u_logits = u_cache.step_window(model, u_win, last_only=True)[0, 0].float().cpu()
             eff_logits = cfg * F.log_softmax(raw_logits, dim=-1) + (1.0 - cfg) * F.log_softmax(u_logits, dim=-1)
 
         raw_log_p = F.log_softmax(raw_logits, dim=-1)

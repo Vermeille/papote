@@ -59,17 +59,204 @@ class Canon(nn.Conv1d):
             self.weight.zero_()
             self.weight[:, :, -1] = 1
 
-    def forward(self, x):
+    def forward(self, x, state: torch.Tensor | None = None):
         # Single-pad causal depthwise conv (exact match to Conv1d, fuses cleanly under compile)
         w = self.weight.squeeze(1).to(x.dtype)  # [D, K]
         k_size = self.kernel_size
         seq_len = x.shape[1]
         if k_size <= 1:
             return x * w[:, -1]
-        xp = F.pad(x, (0, 0, k_size - 1, 0))
+        if state is None:
+            xp = F.pad(x, (0, 0, k_size - 1, 0))
+        else:
+            st = state if state.dtype == x.dtype else state.to(x.dtype)
+            xp = torch.cat([st, x], dim=1)
+            state.copy_(xp[:, -(k_size - 1) :].detach())
+            if seq_len == 1:
+                return (xp * w.transpose(0, 1).unsqueeze(0)).sum(dim=1, keepdim=True)
         out = xp[:, k_size - 1 : k_size - 1 + seq_len] * w[:, k_size - 1]
         for k in range(1, k_size):
             out = out + xp[:, k_size - 1 - k : k_size - 1 - k + seq_len] * w[:, k_size - 1 - k]
+        return out
+
+
+class _LayerKVCache:
+    """Lightweight per-layer view passed through ``SelfAttention.forward(..., kv_cache=...)``."""
+
+    __slots__ = ("cache", "layer_idx", "attn_mask", "is_causal")
+
+    def __init__(
+        self,
+        cache: "KVCache",
+        layer_idx: int,
+        attn_mask: torch.Tensor | None,
+        is_causal: bool,
+    ):
+        self.cache = cache
+        self.layer_idx = layer_idx
+        self.attn_mask = attn_mask
+        self.is_causal = is_causal
+
+    def update_kv(
+        self, k: torch.Tensor, v: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, bool]:
+        c = self.cache
+        li = self.layer_idx
+        past = c.seq_len
+        t_new = k.shape[2]
+        new_len = past + t_new
+        if new_len > c.max_seq_len:
+            raise ValueError(
+                f"KVCache overflow: {new_len} > max_seq_len={c.max_seq_len}. "
+                "Call cache.reset() before starting a new window."
+            )
+        k_buf = c.k[li]
+        v_buf = c.v[li]
+        if (
+            k_buf is None
+            or k_buf.shape[0] != k.shape[0]
+            or k_buf.device != k.device
+            or k_buf.dtype != (c.dtype or k.dtype)
+        ):
+            eff_dtype = c.dtype or k.dtype
+            k_buf = torch.empty(
+                (k.shape[0], k.shape[1], c.max_seq_len, k.shape[3]),
+                dtype=eff_dtype,
+                device=k.device,
+            )
+            v_buf = torch.empty(
+                (v.shape[0], v.shape[1], c.max_seq_len, v.shape[3]),
+                dtype=eff_dtype,
+                device=v.device,
+            )
+            c.k[li] = k_buf
+            c.v[li] = v_buf
+        if k.dtype == k_buf.dtype:
+            k_buf[:, :, past:new_len, :] = k
+            v_buf[:, :, past:new_len, :] = v
+        else:
+            k_buf[:, :, past:new_len, :] = k.to(k_buf.dtype)
+            v_buf[:, :, past:new_len, :] = v.to(v_buf.dtype)
+        k_all = k_buf[:, :, :new_len, :]
+        v_all = v_buf[:, :, :new_len, :]
+        if k_all.dtype != k.dtype:
+            k_all = k_all.to(k.dtype)
+            v_all = v_all.to(v.dtype)
+        return k_all, v_all, self.attn_mask, self.is_causal
+
+
+class KVCache:
+    """Centralized pre-allocated KV + Canon causal-conv cache for exact O(T) decoding.
+
+    Caches post-RoPE, post-``k_norm`` keys/values alongside each layer's ``canon_a``
+    and ``canon_c`` ``(k - 1)``-token history buffers so prefill + incremental decode
+    matches a full un-cached forward pass to floating-point precision.
+
+    Supports:
+      - Unpadded batch_size>=1 prefill, 1-token decode, and multi-token chunk continuation
+      - Variable-length left-padded batches (e.g. parallel RL rollouts) via ``attention_mask``
+      - Sliding-window / prefix-safe single-stream stepping via ``step_window(model, ids)``
+    """
+
+    def __init__(
+        self,
+        *,
+        num_layers: int,
+        batch_size: int = 1,
+        max_seq_len: int = 512,
+        canon_a_kernels: list[int] | None = None,
+        canon_c_kernels: list[int] | None = None,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype | None = None,
+    ):
+        self.num_layers = int(num_layers)
+        self.batch_size = int(batch_size)
+        self.max_seq_len = int(max_seq_len)
+        self.canon_a_kernels = list(canon_a_kernels) if canon_a_kernels is not None else [4] * self.num_layers
+        self.canon_c_kernels = list(canon_c_kernels) if canon_c_kernels is not None else [4] * self.num_layers
+        self.device = torch.device(device) if device is not None else None
+        self.dtype = dtype
+
+        self.seq_len: int = 0
+        self.k: list[torch.Tensor | None] = [None] * self.num_layers
+        self.v: list[torch.Tensor | None] = [None] * self.num_layers
+        self.canon_a: list[torch.Tensor | None] = [None] * self.num_layers
+        self.canon_c: list[torch.Tensor | None] = [None] * self.num_layers
+        self.pad_mask: torch.Tensor | None = None
+        self.row_positions: torch.Tensor | None = None
+        self._cached_tokens: list[int] | None = None
+
+    def reset(self) -> None:
+        """Reset cursor and Canon conv states in place (reusing allocated K/V buffers)."""
+        self.seq_len = 0
+        self.pad_mask = None
+        self.row_positions = None
+        self._cached_tokens = None
+        for i in range(self.num_layers):
+            if self.canon_a[i] is not None:
+                self.canon_a[i].zero_()
+            if self.canon_c[i] is not None:
+                self.canon_c[i].zero_()
+
+    def get_canon_state(self, layer_idx: int, which: str, x: torch.Tensor) -> torch.Tensor | None:
+        k_size = self.canon_a_kernels[layer_idx] if which == "a" else self.canon_c_kernels[layer_idx]
+        if k_size <= 1:
+            return None
+        bufs = self.canon_a if which == "a" else self.canon_c
+        st = bufs[layer_idx]
+        if (
+            st is None
+            or st.shape[0] != x.shape[0]
+            or st.shape[2] != x.shape[2]
+            or st.device != x.device
+        ):
+            st = torch.zeros((x.shape[0], k_size - 1, x.shape[2]), dtype=x.dtype, device=x.device)
+            bufs[layer_idx] = st
+        elif self.seq_len == 0:
+            st.zero_()
+        return st
+
+    def layer(
+        self, layer_idx: int, attn_mask: torch.Tensor | None, is_causal: bool
+    ) -> _LayerKVCache:
+        return _LayerKVCache(self, layer_idx, attn_mask, is_causal)
+
+    def mark_cached_tokens(self, tokens: list[int]) -> None:
+        """Record the exact token window currently stored in a batch-1 cache."""
+        self._cached_tokens = list(tokens)
+
+    @torch.no_grad()
+    def step_window(
+        self,
+        model: "Transformer",
+        window_ids: list[int],
+        *,
+        last_only: bool = True,
+    ) -> torch.Tensor:
+        """Advance a batch-1 cache over ``window_ids``, automatically handling prefix reuse or window rollover."""
+        if not window_ids:
+            raise ValueError("window_ids must be non-empty")
+        win = list(window_ids[-self.max_seq_len :])
+        dev = self.device if self.device is not None else next(model.parameters()).device
+
+        cached = self._cached_tokens
+        if (
+            cached is not None
+            and 0 < len(cached) < len(win)
+            and self.seq_len == len(cached)
+            and len(win) <= self.max_seq_len
+            and win[: len(cached)] == cached
+        ):
+            suffix = win[len(cached) :]
+            x = torch.tensor([suffix], dtype=torch.long, device=dev)
+            out = model(x, kv_cache=self, last_only=last_only)
+            cached.extend(suffix)
+            return out
+
+        self.reset()
+        x = torch.tensor([win], dtype=torch.long, device=dev)
+        out = model(x, kv_cache=self, last_only=last_only)
+        self._cached_tokens = list(win)
         return out
 
 
@@ -188,6 +375,41 @@ class Rotary(torch.nn.Module):
             and k.dtype == torch.bfloat16
             and self.cos_cached_bf16 is not None
         )
+        # Fast zero-sync integer offset path (used by KVCache unpadded decode!)
+        if isinstance(positions, int):
+            end_pos = positions + seq_len
+            if self.cos_cached is not None and end_pos <= self.cos_cached.shape[0]:
+                cos_cached, sin_cached = (
+                    (self.cos_cached_bf16, self.sin_cached_bf16)
+                    if use_bf16_cache
+                    else (self.cos_cached, self.sin_cached)
+                )
+            else:
+                key = self._cache_key(device)
+                cos_cached, sin_cached, cached_len = self._cache.get(key, (None, None, 0))
+                if cached_len < end_pos or cos_cached is None:
+                    t = torch.arange(end_pos, device=device).type_as(self.inv_freq)
+                    freqs = torch.einsum("i,j->ij", t, self.inv_freq)
+                    emb = torch.cat((freqs, freqs), dim=-1).to(device)
+                    cos_cached = emb.cos()
+                    sin_cached = emb.sin()
+                    self._cache[key] = (cos_cached, sin_cached, end_pos)
+            cos, sin = cos_cached[positions:end_pos], sin_cached[positions:end_pos]
+            ndim = q.ndim
+            seq_dim = seq_dim % ndim
+            if seq_dim != ndim - 2:
+                shape = [1] * ndim
+                shape[seq_dim] = seq_len
+                shape[-1] = cos.shape[-1]
+                cos = cos.reshape(shape)
+                sin = sin.reshape(shape)
+            return self.apply_rotary_pos_emb(q, k, v, cos, sin)
+
+        # Optional `(positions_tensor, max_pos_int)` tuple avoids GPU->CPU `.max()` sync!
+        pos_max_hint: int | None = None
+        if isinstance(positions, tuple):
+            positions, pos_max_hint = positions
+
         if (
             self.cos_cached is not None
             and positions is None
@@ -201,7 +423,10 @@ class Rotary(torch.nn.Module):
         elif (
             self.cos_cached is not None
             and positions is not None
-            and int(positions.max()) + 1 <= self.cos_cached.shape[0]
+            and (
+                (pos_max_hint is not None and pos_max_hint + 1 <= self.cos_cached.shape[0])
+                or (pos_max_hint is None and int(positions.max()) + 1 <= self.cos_cached.shape[0])
+            )
         ):
             cos_cached, sin_cached = (
                 (self.cos_cached_bf16, self.sin_cached_bf16)
@@ -211,7 +436,11 @@ class Rotary(torch.nn.Module):
         else:
             key = self._cache_key(device)
             cos_cached, sin_cached, cached_len = self._cache.get(key, (None, None, 0))
-            needed_len = seq_len if positions is None else int(positions.max()) + 1
+            needed_len = (
+                seq_len
+                if positions is None
+                else ((pos_max_hint + 1) if pos_max_hint is not None else int(positions.max()) + 1)
+            )
             if cached_len < needed_len or cos_cached is None:
                 t = torch.arange(needed_len, device=device).type_as(self.inv_freq)
                 freqs = torch.einsum("i,j->ij", t, self.inv_freq)
@@ -404,25 +633,47 @@ class SelfAttention(nn.Module):
                 v = v.reshape(b, l, h_kv, dv).permute(0, 2, 1, 3)
                 g = g.reshape(b, l, h, dv).permute(0, 2, 1, 3)
 
-        if kv_cache is not None:
-            k = torch.cat([kv_cache[0], k], dim=2)
-            v = torch.cat([kv_cache[1], v], dim=2)
-            kv_cache[:] = [k, v]
+        if isinstance(kv_cache, _LayerKVCache):
+            q, k, v = self.rotary(q, k, v, positions=positions)
+            sdpa_scale = None
+            if self.k_norm:
+                k = F.normalize(k.float(), dim=-1, eps=1e-6).to(q.dtype)
+                sdpa_scale = 1.0
+            k, v, attn_mask, is_causal = kv_cache.update_kv(k, v)
+        else:
+            if kv_cache is not None:
+                k = torch.cat([kv_cache[0], k], dim=2)
+                v = torch.cat([kv_cache[1], v], dim=2)
+                kv_cache[:] = [k, v]
 
-        q, k, v = self.rotary(q, k, v, positions=positions)
+            q, k, v = self.rotary(q, k, v, positions=positions)
 
-        sdpa_scale = None
-        if self.k_norm:
-            k = F.normalize(k.float(), dim=-1, eps=1e-6).to(q.dtype)
-            sdpa_scale = 1.0
+            sdpa_scale = None
+            if self.k_norm:
+                k = F.normalize(k.float(), dim=-1, eps=1e-6).to(q.dtype)
+                sdpa_scale = 1.0
+            attn_mask = None
+            is_causal = kv_cache is None
 
         if self.bf16_sdpa:
             att = F.scaled_dot_product_attention(
-                q, k, v, is_causal=kv_cache is None, scale=sdpa_scale, enable_gqa=(h_kv != h)
+                q,
+                k,
+                v,
+                attn_mask=attn_mask,
+                is_causal=is_causal,
+                scale=sdpa_scale,
+                enable_gqa=(h_kv != h),
             ).to(x.dtype)
         else:
             att = F.scaled_dot_product_attention(
-                q.float(), k.float(), v.float(), is_causal=kv_cache is None, scale=sdpa_scale, enable_gqa=(h_kv != h)
+                q.float(),
+                k.float(),
+                v.float(),
+                attn_mask=attn_mask,
+                is_causal=is_causal,
+                scale=sdpa_scale,
+                enable_gqa=(h_kv != h),
             ).to(x.dtype)
 
         if self.post_gate == "feat64":
@@ -544,7 +795,20 @@ class TransformerBlock(nn.Module):
             constant_init(nn.Linear(eff_mlp_dim, hidden_size, bias=False), 0),
         )
 
-    def forward(self, x, kv_cache=None, positions=None):
+    def forward(self, x, kv_cache=None, positions=None, *, valid_mask: torch.Tensor | None = None):
+        if isinstance(kv_cache, _LayerKVCache):
+            h_sa = self.layer_norm1(x)
+            ca_st = kv_cache.cache.get_canon_state(kv_cache.layer_idx, "a", h_sa)
+            sa_out = self.sa(self.canon_a(h_sa, state=ca_st), kv_cache, positions=positions)
+            if valid_mask is not None:
+                sa_out = sa_out * valid_mask
+            x = sa_out + x
+            h_mlp = self.layer_norm2(x)
+            cc_st = kv_cache.cache.get_canon_state(kv_cache.layer_idx, "c", h_mlp)
+            mlp_out = self.feed_forward(self.canon_c(h_mlp, state=cc_st))
+            if valid_mask is not None:
+                mlp_out = mlp_out * valid_mask
+            return mlp_out + x
         x = self.sa(self.canon_a(self.layer_norm1(x)), kv_cache, positions=positions) + x
         x = self.feed_forward(self.canon_c(self.layer_norm2(x))) + x
         return x
@@ -672,6 +936,27 @@ class Transformer(nn.Module):
             if isinstance(mod, Rotary):
                 mod.configure_context(max_seq_len=new_ctx, base=rope_base)
 
+    def make_kv_cache(
+        self,
+        batch_size: int = 1,
+        max_seq_len: int | None = None,
+        *,
+        dtype: torch.dtype | None = None,
+        device: torch.device | str | None = None,
+    ) -> KVCache:
+        """Create a pre-allocated KV + Canon cache bound to this model's geometry."""
+        eff_max = int(max_seq_len) if max_seq_len is not None else int(self.context_size.item())
+        eff_dev = torch.device(device) if device is not None else next(self.parameters()).device
+        return KVCache(
+            num_layers=len(self.transformer_blocks),
+            batch_size=int(batch_size),
+            max_seq_len=eff_max,
+            canon_a_kernels=[int(blk.canon_a.kernel_size) for blk in self.transformer_blocks],
+            canon_c_kernels=[int(blk.canon_c.kernel_size) for blk in self.transformer_blocks],
+            device=eff_dev,
+            dtype=dtype,
+        )
+
     def check_params(self):
         from collections import Counter
 
@@ -702,8 +987,86 @@ class Transformer(nn.Module):
         loss_fn=F.cross_entropy,
         positions=None,
         z_loss: float = 0.0,
+        last_only: bool = False,
+        attention_mask: torch.Tensor | None = None,
     ):
-        if kv_cache is not None and len(kv_cache) != len(self.transformer_blocks):
+        use_structured_cache = isinstance(kv_cache, KVCache)
+        step_attn_mask = None
+        step_is_causal = True
+        valid_mask = None
+        eff_positions = positions
+        seq_t = int(input_ids.shape[1])
+        bsz = int(input_ids.shape[0])
+
+        if use_structured_cache:
+            past_len = kv_cache.seq_len
+            new_len = past_len + seq_t
+            if new_len > kv_cache.max_seq_len:
+                raise ValueError(
+                    f"KVCache overflow: {new_len} > max_seq_len={kv_cache.max_seq_len}. "
+                    "Call cache.reset() before starting a new window."
+                )
+            dev = input_ids.device
+
+            if attention_mask is not None or kv_cache.pad_mask is not None:
+                if kv_cache.pad_mask is None or kv_cache.pad_mask.shape[0] != bsz or kv_cache.pad_mask.device != dev:
+                    kv_cache.pad_mask = torch.zeros((bsz, kv_cache.max_seq_len), dtype=torch.bool, device=dev)
+                if attention_mask is not None:
+                    am_cur = attention_mask.bool().to(dev)
+                    kv_cache.pad_mask[:, past_len:new_len] = am_cur
+                    valid_mask = am_cur.unsqueeze(-1)
+                else:
+                    am_cur = None
+                    kv_cache.pad_mask[:, past_len:new_len] = True
+
+                if eff_positions is None:
+                    if past_len == 0:
+                        assert am_cur is not None
+                        pos_t = (am_cur.long().cumsum(dim=-1) - 1).clamp_min(0)
+                        kv_cache.row_positions = am_cur.long().sum(dim=-1)
+                        eff_positions = (pos_t, max(0, new_len - 1))
+                    else:
+                        if kv_cache.row_positions is None:
+                            kv_cache.row_positions = kv_cache.pad_mask[:, :past_len].long().sum(dim=-1)
+                        if am_cur is None:
+                            if seq_t == 1:
+                                pos_t = kv_cache.row_positions.unsqueeze(1)
+                            else:
+                                pos_t = kv_cache.row_positions.unsqueeze(1) + torch.arange(seq_t, device=dev).unsqueeze(0)
+                            kv_cache.row_positions = kv_cache.row_positions + seq_t
+                        else:
+                            inc = am_cur.long().cumsum(dim=-1) - 1
+                            pos_t = (kv_cache.row_positions.unsqueeze(1) + inc).clamp_min(0)
+                            kv_cache.row_positions = kv_cache.row_positions + am_cur.long().sum(dim=-1)
+                        eff_positions = (pos_t, max(0, new_len - 1))
+
+                step_is_causal = False
+                if seq_t == 1:
+                    step_attn_mask = kv_cache.pad_mask[:, :new_len].view(bsz, 1, 1, new_len)
+                else:
+                    k_idx = torch.arange(new_len, device=dev).unsqueeze(0)
+                    q_idx = (past_len + torch.arange(seq_t, device=dev)).unsqueeze(1)
+                    causal = k_idx <= q_idx  # (seq_t, new_len)
+                    mask_btk = causal.unsqueeze(0) & kv_cache.pad_mask[:, :new_len].unsqueeze(1)
+                    # Guarantee every query row (even left-padded rows) attends to itself to avoid NaN softmax
+                    self_cols = past_len + torch.arange(seq_t, device=dev)
+                    mask_btk[:, torch.arange(seq_t, device=dev), self_cols] = True
+                    step_attn_mask = mask_btk.unsqueeze(1)
+            else:
+                if eff_positions is None and past_len > 0:
+                    eff_positions = past_len
+                if seq_t == 1:
+                    step_attn_mask = None
+                    step_is_causal = False
+                elif past_len == 0:
+                    step_attn_mask = None
+                    step_is_causal = True
+                else:
+                    k_idx = torch.arange(new_len, device=dev).unsqueeze(0)
+                    q_idx = (past_len + torch.arange(seq_t, device=dev)).unsqueeze(1)
+                    step_attn_mask = (k_idx <= q_idx).view(1, 1, seq_t, new_len)
+                    step_is_causal = False
+        elif kv_cache is not None and len(kv_cache) != len(self.transformer_blocks):
             kv_cache.clear()
             kv_cache.extend(
                 [
@@ -719,41 +1082,91 @@ class Transformer(nn.Module):
         if torch.is_autocast_enabled(outputs.device.type):
             outputs = outputs.to(torch.get_autocast_dtype(outputs.device.type))
         outputs = self.layer_norm_in(outputs)
+        vmask_t = valid_mask.to(outputs.dtype) if valid_mask is not None else None
+        if vmask_t is not None:
+            outputs = outputs * vmask_t
 
         if self.dense_residual:
-            feats = [outputs]
+            if use_structured_cache:
+                # Single-matmul dense mixing avoids 300+ tiny eager kernel launches during decode
+                n_slots = 1 + 2 * len(self.transformer_blocks)
+                d_flat = bsz * seq_t * outputs.shape[-1]
+                feats_flat = torch.empty((n_slots, d_flat), dtype=outputs.dtype, device=outputs.device)
+                feats_flat[0] = outputs.reshape(-1)
 
-            def mix_vec(alpha):
-                a = alpha.to(outputs.dtype)
-                h = a[0] * feats[0]
-                for j in range(1, len(feats)):
-                    h = h + a[j] * feats[j]
-                return h
+                def mix_cached(alpha, n_cur: int):
+                    return torch.matmul(alpha.to(outputs.dtype), feats_flat[:n_cur]).view(
+                        bsz, seq_t, outputs.shape[-1]
+                    )
 
-            step = 0
-            for i, blk in enumerate(self.transformer_blocks):
-                h_sa = blk.layer_norm1(mix_vec(self.dense_alphas[step]))
-                feats.append(
-                    blk.sa(
+                step = 0
+                for i, blk in enumerate(self.transformer_blocks):
+                    h_sa = blk.layer_norm1(mix_cached(self.dense_alphas[step], step + 1))
+                    lcache = kv_cache.layer(i, step_attn_mask, step_is_causal)
+                    ca_st = kv_cache.get_canon_state(i, "a", h_sa)
+                    sa_out = blk.sa(blk.canon_a(h_sa, state=ca_st), lcache, positions=eff_positions)
+                    if vmask_t is not None:
+                        sa_out = sa_out * vmask_t
+                    step += 1
+                    feats_flat[step] = sa_out.reshape(-1)
+
+                    h_mlp = blk.layer_norm2(mix_cached(self.dense_alphas[step], step + 1))
+                    cc_st = kv_cache.get_canon_state(i, "c", h_mlp)
+                    mlp_out = blk.feed_forward(blk.canon_c(h_mlp, state=cc_st))
+                    if vmask_t is not None:
+                        mlp_out = mlp_out * vmask_t
+                    step += 1
+                    feats_flat[step] = mlp_out.reshape(-1)
+
+                outputs = mix_cached(self.dense_alphas[-1], n_slots)
+            else:
+                feats = [outputs]
+
+                def mix_vec(alpha):
+                    a = alpha.to(outputs.dtype)
+                    h = a[0] * feats[0]
+                    for j in range(1, len(feats)):
+                        h = h + a[j] * feats[j]
+                    return h
+
+                step = 0
+                for i, blk in enumerate(self.transformer_blocks):
+                    h_sa = blk.layer_norm1(mix_vec(self.dense_alphas[step]))
+                    sa_out = blk.sa(
                         blk.canon_a(h_sa),
                         kv_cache[i] if kv_cache else None,
-                        positions=positions,
+                        positions=eff_positions,
                     )
-                )
-                step += 1
+                    if vmask_t is not None:
+                        sa_out = sa_out * vmask_t
+                    feats.append(sa_out)
+                    step += 1
 
-                h_mlp = blk.layer_norm2(mix_vec(self.dense_alphas[step]))
-                feats.append(blk.feed_forward(blk.canon_c(h_mlp)))
-                step += 1
+                    h_mlp = blk.layer_norm2(mix_vec(self.dense_alphas[step]))
+                    mlp_out = blk.feed_forward(blk.canon_c(h_mlp))
+                    if vmask_t is not None:
+                        mlp_out = mlp_out * vmask_t
+                    feats.append(mlp_out)
+                    step += 1
 
-            outputs = mix_vec(self.dense_alphas[-1])
+                outputs = mix_vec(self.dense_alphas[-1])
         else:
             for i, blk in enumerate(self.transformer_blocks):
-                outputs = blk(
-                    outputs,
-                    kv_cache[i] if kv_cache else None,
-                    positions=positions,
-                )
+                if use_structured_cache:
+                    lcache = kv_cache.layer(i, step_attn_mask, step_is_causal)
+                    outputs = blk(outputs, lcache, positions=eff_positions, valid_mask=vmask_t)
+                else:
+                    outputs = blk(
+                        outputs,
+                        kv_cache[i] if kv_cache else None,
+                        positions=eff_positions,
+                    )
+
+        if use_structured_cache:
+            kv_cache.seq_len += seq_t
+
+        if output_ids is None and last_only:
+            outputs = outputs[:, -1:, :]
 
         if (
             output_ids is not None
