@@ -52,6 +52,8 @@ from papote.inspector import (
     run_mech_on_eval,
     run_single_open_probe,
     run_vibe_subset,
+    stream_chat_complete,
+    stream_complete_raw,
     stream_generate_rich,
     trace_prompt_xray,
 )
@@ -583,7 +585,18 @@ class InspectorState:
                 )
                 meta = {
                     k: ck[k]
-                    for k in ("model_spec", "model_type", "opt_step", "tokens", "stage")
+                    for k in (
+                        "model_spec",
+                        "model_type",
+                        "opt_step",
+                        "tokens",
+                        "stage",
+                        "post_stage",
+                        "chatml",
+                        "chat_format",
+                        "supports_think",
+                        "recipe",
+                    )
                     if isinstance(ck, dict) and k in ck
                 }
                 del ck
@@ -1219,6 +1232,135 @@ def api_assets_delete(asset_key: str):
 def api_generate_stop():
     STATE.stop_event.set()
     return jsonify({"ok": True})
+
+
+def _handle_complete_stream(forced_mode: str | None = None):
+    m, tok, err = _require_model()
+    if err is not None:
+        return err
+
+    data = request.get_json(silent=True) or {}
+    mode = (forced_mode or str(data.get("mode", "raw"))).strip().lower()
+    if mode not in ("raw", "chat"):
+        return jsonify({"error": f"Unknown mode {mode!r}; expected 'raw' or 'chat'."}), 400
+
+    thinking = bool(data.get("thinking", False))
+    max_new_tokens = max(1, min(1024, int(data.get("max_new_tokens", 200))))
+    max_thought_tokens = max(1, min(512, int(data.get("max_thought_tokens", 128))))
+    temperature = max(0.0, min(3.0, float(data.get("temperature", 0.75 if mode == "raw" else 0.72))))
+    top_p = max(0.01, min(1.0, float(data.get("top_p", 0.90))))
+    top_k = max(0, min(16384, int(data.get("top_k", 50))))
+    typical_raw = data.get("typical_p")
+    typical_p = float(typical_raw) if typical_raw not in (None, "", 0, "0", 1, "1") else None
+    repeat_penalty = max(1.0, min(2.5, float(data.get("repeat_penalty", 1.06 if mode == "raw" else 1.08))))
+    repeat_window = max(1, min(512, int(data.get("repeat_window", 48))))
+    cfg = max(0.0, min(10.0, float(data.get("cfg", 1.0))))
+    seed_raw = data.get("seed")
+    seed = int(seed_raw) if seed_raw not in (None, "") else None
+    prepend_soh = bool(data.get("prepend_soh", True))
+    save_story = bool(data.get("save", False))
+
+    if mode == "raw":
+        prompt = str(data.get("prompt", ""))
+        raw_stops = data.get("stop_sequences") or []
+        if isinstance(raw_stops, str):
+            stop_sequences = [s for s in raw_stops.split(",") if s]
+        elif isinstance(raw_stops, list):
+            stop_sequences = [str(s) for s in raw_stops if s]
+        else:
+            stop_sequences = []
+        if not prompt and not prepend_soh:
+            return jsonify({"error": "Enter a prompt or enable Prepend <|SOH|>."}), 400
+    else:
+        messages = data.get("messages")
+        if not isinstance(messages, list) or not messages:
+            return jsonify({"error": "Provide a non-empty 'messages' list for chat mode."}), 400
+        assistant_role = str(data.get("assistant_role", "assistant")).strip() or "assistant"
+        keep_thoughts = bool(data.get("keep_thoughts", True))
+
+    STATE.stop_event.clear()
+
+    def event_stream():
+        try:
+            with STATE.busy(), STATE.lock:
+                if mode == "raw":
+                    stream = stream_complete_raw(
+                        m,
+                        tok,
+                        prompt,
+                        thinking=thinking,
+                        max_new_tokens=max_new_tokens,
+                        max_thought_tokens=max_thought_tokens,
+                        temperature=temperature,
+                        top_p=top_p,
+                        top_k=top_k,
+                        typical_p=typical_p,
+                        repeat_penalty=repeat_penalty,
+                        repeat_window=repeat_window,
+                        cfg=cfg,
+                        seed=seed,
+                        prepend_soh=prepend_soh,
+                        stop_sequences=stop_sequences,
+                        stop_event=STATE.stop_event,
+                    )
+                else:
+                    stream = stream_chat_complete(
+                        m,
+                        tok,
+                        messages,
+                        thinking=thinking,
+                        max_new_tokens=max_new_tokens,
+                        max_thought_tokens=max_thought_tokens,
+                        temperature=temperature,
+                        top_p=top_p,
+                        top_k=top_k,
+                        typical_p=typical_p,
+                        repeat_penalty=repeat_penalty,
+                        repeat_window=repeat_window,
+                        assistant_role=assistant_role,
+                        keep_thoughts=keep_thoughts,
+                        seed=seed,
+                        stop_event=STATE.stop_event,
+                    )
+
+                for ev in stream:
+                    if ev.get("type") == "done" and save_story:
+                        gdir = generations_dir()
+                        gdir.mkdir(parents=True, exist_ok=True)
+                        if mode == "raw":
+                            txt_to_save = ev.get("full_text", "")
+                            seed_lbl = prompt[:48]
+                        else:
+                            txt_to_save = ev.get("wire_prompt", "") or ev.get("text", "")
+                            last_user = ""
+                            for msg in reversed(messages):
+                                if isinstance(msg, dict) and msg.get("role") == "user":
+                                    last_user = str(msg.get("content", ""))[:48]
+                                    break
+                            seed_lbl = f"chat_{last_user}"
+                        slug = "".join(c for c in seed_lbl if c.isalnum() or c in " _-").strip().replace(" ", "_")
+                        fname = f"{int(time.time())}_{slug or mode}.txt"
+                        (gdir / fname).write_text(txt_to_save, encoding="utf-8")
+                        ev["saved_file"] = fname
+                    yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+        except Exception as exc:
+            yield f"data: {json.dumps({'type': 'error', 'error': str(exc)})}\n\n"
+
+    return Response(
+        stream_with_context(event_stream()),
+        mimetype="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.route("/api/complete/stream", methods=["POST"])
+def api_complete_stream():
+    return _handle_complete_stream(forced_mode=None)
+
+
+@app.route("/api/chat/stream", methods=["POST"])
+def api_chat_stream():
+    return _handle_complete_stream(forced_mode="chat")
 
 
 @app.route("/api/generate/stream", methods=["POST"])

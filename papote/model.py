@@ -1486,6 +1486,10 @@ def peek_safetensors_metadata(path: str | Path) -> dict:
         "dtype": weight_dtype,
         "num_tensors": len(keys),
         "stage": parsed.get("stage"),
+        "post_stage": parsed.get("post_stage"),
+        "chatml": parsed.get("chatml"),
+        "chat_format": parsed.get("chat_format"),
+        "supports_think": parsed.get("supports_think"),
         "opt_step": parsed.get("opt_step"),
         "tokens": parsed.get("tokens"),
     }
@@ -1690,7 +1694,21 @@ def convert_checkpoint_to_safetensors(
     )
     meta = {
         k: ck[k]
-        for k in ("opt_step", "tokens", "stage", "eval512", "eval2048", "floor_frac", "start_frac", "total_steps")
+        for k in (
+            "opt_step",
+            "tokens",
+            "stage",
+            "post_stage",
+            "chatml",
+            "chat_format",
+            "supports_think",
+            "recipe",
+            "eval512",
+            "eval2048",
+            "floor_frac",
+            "start_frac",
+            "total_steps",
+        )
         if isinstance(ck, dict) and k in ck
     }
     model_spec = ck.get("model_spec") or ck.get("model_type") if isinstance(ck, dict) else None

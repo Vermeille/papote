@@ -55,11 +55,12 @@
   </header>
 
   <nav class="tabbar" role="tablist">
-    <button class="tab active" data-tab="gen"><span class="tab-k">1</span>Generate &amp; Token X-Ray</button>
-    <button class="tab" data-tab="attn"><span class="tab-k">2</span>Attention, Gates &amp; Logit Lens</button>
-    <button class="tab" data-tab="dla"><span class="tab-k">3</span>Direct Logit Attribution</button>
-    <button class="tab" data-tab="probes"><span class="tab-k">4</span>Soul Probes v2 &amp; Vibe Lab</button>
-    <button class="tab" data-tab="anatomy"><span class="tab-k">5</span>Model Anatomy &amp; Eval</button>
+    <button class="tab active" data-tab="complete"><span class="tab-k">1</span>Complete &amp; Chat</button>
+    <button class="tab" data-tab="gen"><span class="tab-k">2</span>Token X-Ray</button>
+    <button class="tab" data-tab="attn"><span class="tab-k">3</span>Attention, Gates &amp; Logit Lens</button>
+    <button class="tab" data-tab="dla"><span class="tab-k">4</span>Direct Logit Attribution</button>
+    <button class="tab" data-tab="probes"><span class="tab-k">5</span>Soul Probes v2 &amp; Vibe Lab</button>
+    <button class="tab" data-tab="anatomy"><span class="tab-k">6</span>Model Anatomy &amp; Eval</button>
     <div id="toast-bar" class="toast-inline"></div>
   </nav>
 
@@ -79,9 +80,203 @@
     </div>
 
     <!-- =================================================================== -->
-    <!-- TAB 1: GENERATE & TOKEN X-RAY                                       -->
+    <!-- TAB 1: COMPLETE & CHAT (MAIN INTERFACE)                             -->
     <!-- =================================================================== -->
-    <section id="tab-gen" class="tab-panel active">
+    <section id="tab-complete" class="tab-panel active">
+      <div class="play-grid">
+        <section class="panel play-stage">
+          <div class="play-toolbar">
+            <div class="play-toolbar-left">
+              <div class="seg-group" id="play-mode-group" role="tablist" aria-label="Completion mode">
+                <button class="seg active" data-pmode="raw" type="button">Raw Completion</button>
+                <button class="seg" data-pmode="chat" type="button">Chat</button>
+              </div>
+              <button id="btn-play-think" class="think-toggle" type="button" aria-pressed="false" title="Toggle <|STX|>thought reasoning before responding">
+                <span class="think-spark" aria-hidden="true">✦</span>
+                <span>Thinking</span>
+                <span id="play-think-state" class="think-pill">OFF</span>
+              </button>
+              <span id="play-cap-hint" class="pill pill-muted hidden"></span>
+            </div>
+
+            <div class="play-toolbar-actions">
+              <span id="play-ctx-pill" class="pill pill-muted" title="Tokens used / model context window">0 ctx</span>
+              <button id="btn-play-wire" class="btn btn-sm btn-ghost" type="button" title="Toggle exact wire prompt (<|SOH|> / <|STX|>...<|ETX|>)">Wire</button>
+              <button id="btn-play-to-xray" class="btn btn-sm btn-secondary" type="button" title="Inspect prompt &amp; continuation in Token X-Ray">X-Ray →</button>
+              <button id="btn-play-to-attn" class="btn btn-sm btn-secondary" type="button" title="Trace prompt in Attention, Gates &amp; Logit Lens">Attention →</button>
+            </div>
+          </div>
+
+          <div id="play-wire-box" class="wire-box hidden">
+            <div class="wire-box-head">
+              <span class="mono-sm muted">Exact Wire Prompt</span>
+              <div class="btn-row-inline">
+                <button id="btn-copy-wire" class="btn btn-sm btn-ghost" type="button">Copy</button>
+                <button id="btn-close-wire" class="btn btn-sm btn-ghost" type="button" aria-label="Close wire preview">✕</button>
+              </div>
+            </div>
+            <pre id="play-wire-pre" class="wire-pre"></pre>
+          </div>
+
+          <!-- SUB-VIEW A: RAW COMPLETION -->
+          <div id="play-raw-view" class="play-subview active">
+            <div id="play-raw-presets" class="chip-row"></div>
+
+            <div id="play-raw-thought-wrap" class="thought-card hidden">
+              <details id="play-raw-thought-details" class="thought-details" open>
+                <summary class="thought-summary">
+                  <span class="thought-title">
+                    <span class="think-spark" aria-hidden="true">✦</span>
+                    <span id="play-raw-thought-lbl">Thought</span>
+                  </span>
+                  <span id="play-raw-thought-meta" class="mono-sm muted">—</span>
+                </summary>
+                <div id="play-raw-thought-body" class="thought-body"></div>
+              </details>
+            </div>
+
+            <textarea id="play-raw-editor" class="play-editor" rows="13" placeholder="Entrez un début de texte en français... (Ctrl+Enter pour compléter)">Elle posa sa tasse sur la table sans le regarder.
+- Tu savais depuis le début, n'est-ce pas ?</textarea>
+
+            <div class="play-raw-footer">
+              <div class="btn-row-inline">
+                <button id="btn-raw-complete" class="btn btn-primary" type="button">Complete</button>
+                <button id="btn-raw-stop" class="btn btn-danger" type="button" disabled>Stop</button>
+                <button id="btn-raw-regen" class="btn btn-secondary" type="button" disabled title="Rewind last completion and generate again">Regenerate</button>
+                <button id="btn-raw-undo" class="btn btn-secondary" type="button" disabled title="Undo last appended completion">Undo</button>
+                <button id="btn-raw-copy" class="btn btn-ghost" type="button">Copy</button>
+                <button id="btn-raw-clear" class="btn btn-ghost" type="button">Clear</button>
+              </div>
+              <div id="play-raw-meta" class="play-meta-strip">Ctrl+Enter to complete</div>
+            </div>
+          </div>
+
+          <!-- SUB-VIEW B: CHAT MODE -->
+          <div id="play-chat-view" class="play-subview">
+            <details id="play-sys-details" class="sys-details">
+              <summary class="sys-summary">
+                <span class="sys-label">System / Scene</span>
+                <span id="play-sys-preview" class="sys-preview muted">Empty (free conversation)</span>
+              </summary>
+              <div class="sys-body">
+                <div id="play-sys-presets" class="chip-row"></div>
+                <textarea id="play-sys-input" rows="2" placeholder="Scene, setting, or persona instructions (optional)..."></textarea>
+              </div>
+            </details>
+
+            <div id="play-chat-thread" class="chat-thread" aria-live="polite"></div>
+
+            <div class="chat-composer">
+              <textarea id="play-chat-input" rows="2" placeholder="Écrivez un message... (Enter pour envoyer · Shift+Enter nouvelle ligne)"></textarea>
+              <div class="chat-composer-bar">
+                <div class="btn-row-inline">
+                  <button id="btn-chat-new" class="btn btn-sm btn-ghost" type="button">New Chat</button>
+                  <button id="btn-chat-regen" class="btn btn-sm btn-secondary" type="button" disabled>Regenerate</button>
+                  <span id="play-chat-meta" class="mono-sm muted"></span>
+                </div>
+                <div class="btn-row-inline">
+                  <button id="btn-chat-stop" class="btn btn-danger hidden" type="button">Stop</button>
+                  <button id="btn-chat-send" class="btn btn-primary" type="button">Send ↵</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <aside class="panel play-rail">
+          <details id="play-settings-details" class="sampler-details" open>
+            <summary class="sampler-summary">
+              <span>Generation Settings</span>
+              <span id="play-summary-pills" class="sampler-summary-pills">T=0.75 · p=0.90 · 200t</span>
+            </summary>
+
+            <div class="panel-head rail-head-desktop">
+              <h2>Sampler &amp; Controls</h2>
+              <span class="hint">Live</span>
+            </div>
+
+            <div id="play-sampler-presets" class="chip-row">
+              <button class="chip active" data-spreset="balanced" type="button">Balanced</button>
+              <button class="chip" data-spreset="creative" type="button">Creative</button>
+              <button class="chip" data-spreset="focused" type="button">Focused</button>
+              <button class="chip" data-spreset="greedy" type="button">Greedy</button>
+            </div>
+
+            <div class="slider-group">
+              <label><span>Temperature <small>(0 = greedy)</small></span><strong id="pl-val-temp">0.75</strong></label>
+              <input id="pl-temp" type="range" min="0" max="2.0" step="0.02" value="0.75" />
+
+              <label><span>Top-P (nucleus)</span><strong id="pl-val-topp">0.90</strong></label>
+              <input id="pl-topp" type="range" min="0.10" max="1.00" step="0.01" value="0.90" />
+
+              <label><span>Top-K <small>(0 = off)</small></span><strong id="pl-val-topk">50</strong></label>
+              <input id="pl-topk" type="range" min="0" max="200" step="1" value="50" />
+
+              <label><span>Repeat Penalty</span><strong id="pl-val-rep">1.06</strong></label>
+              <input id="pl-rep" type="range" min="1.00" max="1.40" step="0.02" value="1.06" />
+
+              <label><span>Repeat Window</span><strong id="pl-val-repwin">48</strong></label>
+              <input id="pl-repwin" type="range" min="16" max="256" step="8" value="48" />
+
+              <label><span>Max New Tokens</span><strong id="pl-val-maxtok">200</strong></label>
+              <input id="pl-maxtok" type="range" min="16" max="1024" step="8" value="200" />
+            </div>
+
+            <div id="pl-think-opts" class="rail-section">
+              <div class="rail-sec-title"><span class="think-spark" aria-hidden="true">✦</span> Thinking Budget</div>
+              <div class="slider-group">
+                <label><span>Max Thought Tokens</span><strong id="pl-val-maxthink">128</strong></label>
+                <input id="pl-maxthink" type="range" min="16" max="512" step="8" value="128" />
+              </div>
+              <div class="inline-opts">
+                <label class="check-row" id="pl-keep-thoughts-row"><input id="pl-keep-thoughts" type="checkbox" checked /> Keep thoughts in chat context</label>
+                <label class="check-row"><input id="pl-autocollapse-thought" type="checkbox" /> Collapse thought after reply starts</label>
+              </div>
+            </div>
+
+            <div id="pl-raw-opts" class="rail-section">
+              <div class="rail-sec-title">Raw Completion Options</div>
+              <div class="slider-group">
+                <label><span>Prompt CFG <small>(1.0 = off)</small></span><strong id="pl-val-cfg">1.0</strong></label>
+                <input id="pl-cfg" type="range" min="1.0" max="5.0" step="0.1" value="1.0" />
+              </div>
+              <div class="inline-opts">
+                <label class="field-sm">
+                  <span>Stop seqs</span>
+                  <input id="pl-stops" type="text" placeholder="e.g. \n\n, ---" title="Comma-separated stop strings (\n supported)" />
+                </label>
+                <label class="check-row"><input id="pl-soh" type="checkbox" checked /> Prepend <code>&lt;|SOH|&gt;</code></label>
+              </div>
+            </div>
+
+            <div id="pl-chat-opts" class="rail-section hidden">
+              <div class="rail-sec-title">ChatML Options</div>
+              <div class="inline-opts">
+                <label class="field-sm">
+                  <span>Assistant role</span>
+                  <input id="pl-asst-role" type="text" value="assistant" />
+                </label>
+              </div>
+            </div>
+
+            <div class="rail-section">
+              <div class="inline-opts">
+                <label class="field-sm">
+                  <span>Seed</span>
+                  <input id="pl-seed" type="number" placeholder="random" />
+                </label>
+                <label class="check-row"><input id="pl-save" type="checkbox" /> Save output to <code>generated/</code></label>
+              </div>
+            </div>
+          </details>
+        </aside>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- TAB 2: TOKEN X-RAY                                                  -->
+    <!-- =================================================================== -->
+    <section id="tab-gen" class="tab-panel">
       <div class="gen-grid">
         <aside class="panel controls-rail">
           <div class="panel-head">

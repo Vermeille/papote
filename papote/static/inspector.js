@@ -33,6 +33,20 @@ const APP = {
   pendingDeleteName: null,
   renamingName: null,
   pendingAssetKey: null,
+  // Main Complete & Chat interface state
+  playMode: "raw",
+  playThinking: false,
+  playModeUserSet: false,
+  playThinkUserSet: false,
+  playGenerating: false,
+  playAbortCtrl: null,
+  rawLastPrefix: null,
+  rawLastThought: "",
+  rawLastWire: "",
+  chatMessages: [],
+  chatEditingIdx: null,
+  chatLastWire: "",
+  playLastCtx: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -158,7 +172,7 @@ function initTabs() {
       else openWeightsDrawer();
       return;
     }
-    const map = { "1": "gen", "2": "attn", "3": "dla", "4": "probes", "5": "anatomy" };
+    const map = { "1": "complete", "2": "gen", "3": "attn", "4": "dla", "5": "probes", "6": "anatomy" };
     if (map[e.key]) switchTab(map[e.key]);
   });
 }
@@ -237,11 +251,16 @@ function renderModelPills(m, mem = null) {
   ].filter(Boolean).join("+") || "Plain";
   const vram = m.vram ? ` · ${Math.round(m.vram.allocated_mb)}/${Math.round(m.vram.total_mb)} MB` : "";
   const dtTag = m.dtype === "bfloat16" ? " · bf16" : "";
+  const capPills = [
+    m.supports_chat ? `<span class="pill pill-good">ChatML</span>` : "",
+    m.supports_think ? `<span class="pill pill-violet">✦ Think</span>` : "",
+  ].join("");
   el.innerHTML = `
     <span class="pill pill-accent">${esc(m.model_spec)}</span>
     <span class="pill">${m.params_total_m}M <span class="muted">(${m.params_backbone_m}M bb)</span></span>
     <span class="pill">D=${m.hidden_size} L=${m.num_layers} H=${m.num_heads}</span>
     <span class="pill">${esc(feats)}</span>
+    ${capPills}
     <span class="pill">${esc(m.device.toUpperCase())}${esc(dtTag)}${esc(vram)}</span>
   `;
 }
@@ -822,6 +841,7 @@ async function refreshStatus(silent = false) {
     APP.status = st;
     APP.runtimeSyncedAt = Date.now();
     renderModelPills(st.model, st.memory);
+    syncPlayCapabilities(st.model);
     renderSavedList(st.saved_files || []);
 
     const sel = $("ckpt-select");
@@ -865,6 +885,9 @@ async function loadCheckpointPath(path, device = "auto") {
     APP.charData = null;
     APP.dialogueResults = null;
     APP.liveEval = null;
+    APP.playModeUserSet = false;
+    APP.playThinkUserSet = false;
+    APP.playLastCtx = null;
     $("char-verdict-banner")?.classList.add("hidden");
     $("char-kpis")?.classList.add("hidden");
     $("dialogue-summary")?.classList.add("hidden");
@@ -873,6 +896,7 @@ async function loadCheckpointPath(path, device = "auto") {
     renderCharTable();
     renderDialogueCards();
     renderModelPills(res.model, res.memory);
+    syncPlayCapabilities(res.model);
     toast(`Loaded ${res.model.ckpt_name} (${res.model.dtype}) on ${res.model.device}`);
     setTopbarDrawer(false);
     await refreshStatus();
@@ -896,7 +920,948 @@ async function loadCheckpointUI() {
 }
 
 // =========================================================================
-// TAB 1: GENERATE & TOKEN X-RAY
+// TAB 1: COMPLETE & CHAT (MAIN INTERFACE)
+// =========================================================================
+
+const PLAY_SAMPLER_PRESETS = {
+  balanced: { temp: 0.75, topp: 0.90, topk: 50, rep: 1.06 },
+  creative: { temp: 0.95, topp: 0.94, topk: 80, rep: 1.08 },
+  focused:  { temp: 0.45, topp: 0.85, topk: 30, rep: 1.04 },
+  greedy:   { temp: 0.00, topp: 1.00, topk: 0,  rep: 1.00 },
+};
+
+function updatePlaySamplerSummary() {
+  const el = $("play-summary-pills");
+  if (!el) return;
+  const t = parseFloat($("pl-temp").value).toFixed(2);
+  const p = parseFloat($("pl-topp").value).toFixed(2);
+  const m = $("pl-maxtok").value;
+  const th = APP.playThinking ? ` · ✦${$("pl-maxthink").value}t` : "";
+  el.textContent = `T=${t} · p=${p} · ${m}t${th}`;
+}
+
+function applyPlaySamplerPreset(name) {
+  const pr = PLAY_SAMPLER_PRESETS[name];
+  if (!pr) return;
+  $("pl-temp").value = String(pr.temp);
+  $("pl-val-temp").textContent = pr.temp.toFixed(2);
+  $("pl-topp").value = String(pr.topp);
+  $("pl-val-topp").textContent = pr.topp.toFixed(2);
+  $("pl-topk").value = String(pr.topk);
+  $("pl-val-topk").textContent = String(pr.topk);
+  $("pl-rep").value = String(pr.rep);
+  $("pl-val-rep").textContent = pr.rep.toFixed(2);
+  document.querySelectorAll("#play-sampler-presets .chip").forEach((c) => {
+    c.classList.toggle("active", c.dataset.spreset === name);
+  });
+  updatePlaySamplerSummary();
+}
+
+function updatePlayCtxPill(used = null, maxCtx = null) {
+  const pill = $("play-ctx-pill");
+  if (!pill) return;
+  const ctx = maxCtx || APP.playLastCtx?.max || APP.status?.model?.context_size || null;
+  if (used != null && ctx) {
+    APP.playLastCtx = { used, max: ctx };
+    pill.textContent = `${used} / ${ctx} ctx`;
+    const frac = used / Math.max(1, ctx);
+    pill.className = "pill " + (frac >= 0.92 ? "pill-bad" : frac >= 0.78 ? "pill-warn" : "pill-muted");
+  } else if (ctx) {
+    pill.textContent = `ctx ${ctx}`;
+    pill.className = "pill pill-muted";
+  } else {
+    pill.textContent = "0 ctx";
+    pill.className = "pill pill-muted";
+  }
+}
+
+function updatePlayCapHint() {
+  const el = $("play-cap-hint");
+  if (!el) return;
+  const m = APP.status?.model;
+  if (!m || !m.loaded) {
+    el.classList.add("hidden");
+    return;
+  }
+  el.classList.remove("hidden");
+  if (APP.playMode === "chat" && !m.supports_chat) {
+    el.className = "pill pill-warn";
+    el.textContent = "Base LM (not ChatML-tuned)";
+  } else if (APP.playThinking && !m.supports_think) {
+    el.className = "pill pill-warn";
+    el.textContent = "Not Think-tuned";
+  } else if (m.supports_think) {
+    el.className = "pill pill-violet";
+    el.textContent = "✦ ChatML + Think";
+  } else if (m.supports_chat) {
+    el.className = "pill pill-good";
+    el.textContent = "ChatML ready";
+  } else {
+    el.classList.add("hidden");
+  }
+}
+
+function setPlayMode(mode, fromUser = true) {
+  const m = mode === "chat" ? "chat" : "raw";
+  if (fromUser) APP.playModeUserSet = true;
+  APP.playMode = m;
+  document.querySelectorAll("#play-mode-group .seg").forEach((b) => {
+    b.classList.toggle("active", b.dataset.pmode === m);
+  });
+  $("play-raw-view")?.classList.toggle("active", m === "raw");
+  $("play-chat-view")?.classList.toggle("active", m === "chat");
+  $("pl-raw-opts")?.classList.toggle("hidden", m !== "raw");
+  $("pl-chat-opts")?.classList.toggle("hidden", m !== "chat");
+  $("pl-keep-thoughts-row")?.classList.toggle("hidden", m !== "chat");
+  updatePlayCapHint();
+  refreshWirePreview();
+  if (m === "chat") renderChatThread();
+}
+
+function setPlayThinking(enabled, fromUser = true) {
+  const on = !!enabled;
+  if (fromUser) APP.playThinkUserSet = true;
+  APP.playThinking = on;
+  const btn = $("btn-play-think");
+  if (btn) {
+    btn.classList.toggle("active", on);
+    btn.setAttribute("aria-pressed", on ? "true" : "false");
+  }
+  const st = $("play-think-state");
+  if (st) st.textContent = on ? "ON" : "OFF";
+  $("pl-think-opts")?.classList.toggle("is-active", on);
+  updatePlaySamplerSummary();
+  updatePlayCapHint();
+  refreshWirePreview();
+}
+
+function syncPlayCapabilities(m) {
+  if (m && m.loaded) {
+    if (!APP.playModeUserSet) {
+      setPlayMode(m.supports_chat ? "chat" : "raw", false);
+    }
+    if (!APP.playThinkUserSet) {
+      setPlayThinking(!!m.supports_think, false);
+    }
+    updatePlayCtxPill(APP.playLastCtx?.used ?? null, m.context_size);
+  }
+  updatePlayCapHint();
+}
+
+function buildChatWireMessages(upToIndex = null) {
+  const msgs = [];
+  const sys = ($("play-sys-input")?.value || "").trim();
+  if (sys) msgs.push({ role: "system", content: sys });
+  const keepTh = !!$("pl-keep-thoughts")?.checked;
+  const end = upToIndex == null ? APP.chatMessages.length : Math.min(APP.chatMessages.length, upToIndex + 1);
+  for (let i = 0; i < end; i++) {
+    const m = APP.chatMessages[i];
+    if (m.role === "assistant") {
+      if (keepTh && m.thought && m.thought.trim()) {
+        msgs.push({ role: "thought", content: m.thought.trim() });
+      }
+      msgs.push({ role: "assistant", content: m.content || "" });
+    } else {
+      msgs.push({ role: m.role, content: m.content || "" });
+    }
+  }
+  return msgs;
+}
+
+function formatChatWireText(upToIndex = null, addGenPrompt = false) {
+  const msgs = buildChatWireMessages(upToIndex);
+  const role = ($("pl-asst-role")?.value || "assistant").trim() || "assistant";
+  let out = msgs.map((m) => `<|STX|>${m.role}\n${m.content}<|ETX|>\n`).join("");
+  if (addGenPrompt) {
+    out += `<|STX|>${APP.playThinking ? "thought" : role}\n`;
+  }
+  return out;
+}
+
+function buildCurrentWirePrompt() {
+  if (APP.playMode === "chat") {
+    if (APP.chatMessages.length) {
+      const last = APP.chatMessages[APP.chatMessages.length - 1];
+      return formatChatWireText(null, last.role === "user");
+    }
+    return formatChatWireText(null, false);
+  }
+  const editorVal = $("play-raw-editor")?.value || "";
+  if (APP.rawLastWire && APP.rawLastThought && editorVal.length > 0) {
+    return APP.rawLastWire;
+  }
+  const soh = $("pl-soh")?.checked ? "<|SOH|>" : "";
+  return soh + editorVal;
+}
+
+function refreshWirePreview() {
+  const box = $("play-wire-box");
+  if (!box || box.classList.contains("hidden")) return;
+  $("play-wire-pre").textContent = buildCurrentWirePrompt() || "(empty)";
+}
+
+function parseStopSequences(raw) {
+  if (!raw || !raw.trim()) return [];
+  return raw
+    .split(",")
+    .map((s) => s.replace(/\\n/g, "\n").replace(/\\t/g, "\t"))
+    .filter((s) => s.length > 0);
+}
+
+function collectPlayPayloadBase() {
+  const seedRaw = ($("pl-seed")?.value || "").trim();
+  return {
+    thinking: APP.playThinking,
+    temperature: parseFloat($("pl-temp").value),
+    top_p: parseFloat($("pl-topp").value),
+    top_k: parseInt($("pl-topk").value, 10),
+    repeat_penalty: parseFloat($("pl-rep").value),
+    repeat_window: parseInt($("pl-repwin").value, 10),
+    max_new_tokens: parseInt($("pl-maxtok").value, 10),
+    max_thought_tokens: parseInt($("pl-maxthink").value, 10),
+    seed: seedRaw ? parseInt(seedRaw, 10) : null,
+    save: !!$("pl-save")?.checked,
+  };
+}
+
+function setPlayBusy(busy) {
+  APP.playGenerating = busy;
+  $("btn-raw-complete").disabled = busy;
+  $("btn-raw-stop").disabled = !busy;
+  $("btn-raw-regen").disabled = busy || APP.rawLastPrefix === null;
+  $("btn-raw-undo").disabled = busy || APP.rawLastPrefix === null;
+  $("play-raw-editor")?.classList.toggle("is-streaming", busy && APP.playMode === "raw");
+
+  $("btn-chat-send").disabled = busy;
+  $("btn-chat-send").classList.toggle("hidden", busy);
+  $("btn-chat-stop").classList.toggle("hidden", !busy);
+  const canRegenChat = !busy && APP.chatMessages.some((m) => m.role === "user");
+  $("btn-chat-regen").disabled = !canRegenChat;
+}
+
+async function stopPlayComplete() {
+  if (APP.playAbortCtrl) APP.playAbortCtrl.abort();
+  await fetch("/api/generate/stop", { method: "POST" }).catch(() => {});
+  toast("Stopped generation.");
+}
+
+async function consumeCompleteSSE(payload, handlers) {
+  APP.playAbortCtrl = new AbortController();
+  maybeNotifyWake();
+  const resp = await fetch("/api/complete/stream", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    signal: APP.playAbortCtrl.signal,
+  });
+  if (!resp.ok) {
+    const err = await resp.json().catch(() => ({ error: `HTTP ${resp.status}` }));
+    throw new Error(err.error || `HTTP ${resp.status}`);
+  }
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buf = "";
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    const parts = buf.split("\n\n");
+    buf = parts.pop() || "";
+    for (const chunk of parts) {
+      if (!chunk.startsWith("data: ")) continue;
+      const ev = JSON.parse(chunk.slice(6));
+      if (ev.type === "error") throw new Error(ev.error);
+      if (handlers[ev.type]) handlers[ev.type](ev);
+    }
+  }
+}
+
+async function runRawComplete({ useLastPrefix = false } = {}) {
+  if (APP.playGenerating) return;
+  const editor = $("play-raw-editor");
+  if (useLastPrefix && APP.rawLastPrefix !== null) {
+    editor.value = APP.rawLastPrefix;
+  }
+  const prompt = editor.value;
+  const prependSoh = !!$("pl-soh").checked;
+  if (!prompt.length && !prependSoh) {
+    return toast("Enter a prompt or enable Prepend <|SOH|>.", true);
+  }
+
+  APP.rawLastPrefix = prompt;
+  APP.rawLastThought = "";
+  APP.rawLastWire = "";
+  setPlayBusy(true);
+
+  const thWrap = $("play-raw-thought-wrap");
+  const thDetails = $("play-raw-thought-details");
+  const thLbl = $("play-raw-thought-lbl");
+  const thMeta = $("play-raw-thought-meta");
+  const thBody = $("play-raw-thought-body");
+  if (APP.playThinking) {
+    thWrap.classList.remove("hidden");
+    thDetails.open = true;
+    thDetails.classList.add("streaming-thought");
+    thLbl.textContent = "Thinking...";
+    thMeta.textContent = "0 tok";
+    thBody.textContent = "";
+    thBody.classList.add("is-streaming");
+  } else {
+    thWrap.classList.add("hidden");
+    thDetails.classList.remove("streaming-thought");
+    thBody.classList.remove("is-streaming");
+  }
+
+  const metaEl = $("play-raw-meta");
+  metaEl.textContent = APP.playThinking ? "Thinking..." : "Streaming...";
+
+  const payload = {
+    mode: "raw",
+    prompt,
+    ...collectPlayPayloadBase(),
+    cfg: parseFloat($("pl-cfg").value),
+    prepend_soh: prependSoh,
+    stop_sequences: parseStopSequences($("pl-stops").value),
+  };
+
+  const t0 = performance.now();
+  let txtCount = 0;
+  let thCount = 0;
+
+  try {
+    await consumeCompleteSSE(payload, {
+      start: (ev) => {
+        updatePlayCtxPill(ev.prompt_tokens, ev.context_size);
+        APP.rawLastWire = ev.wire_prompt || "";
+        refreshWirePreview();
+      },
+      phase: (ev) => {
+        if (ev.phase === "thought") {
+          thWrap.classList.remove("hidden");
+          thDetails.open = true;
+          thDetails.classList.add("streaming-thought");
+          thLbl.textContent = "Thinking...";
+          thBody.classList.add("is-streaming");
+        } else if (ev.phase === "text") {
+          metaEl.textContent = "Completing...";
+        }
+      },
+      delta: (ev) => {
+        const dt = Math.max(0.05, (performance.now() - t0) / 1000);
+        if (ev.phase === "thought") {
+          if (ev.text) {
+            APP.rawLastThought += ev.text;
+            thBody.textContent = APP.rawLastThought;
+          }
+          thCount = ev.n_tokens ?? thCount;
+          thMeta.textContent = `${thCount} tok · ${(thCount / dt).toFixed(1)}/s`;
+        } else {
+          if (ev.text) {
+            editor.value += ev.text;
+            editor.scrollTop = editor.scrollHeight;
+          }
+          txtCount = ev.n_tokens ?? txtCount;
+          metaEl.textContent = `${txtCount} tok · ${((txtCount + thCount) / dt).toFixed(1)}/s`;
+        }
+      },
+      phase_done: (ev) => {
+        if (ev.phase === "thought") {
+          thDetails.classList.remove("streaming-thought");
+          thBody.classList.remove("is-streaming");
+          APP.rawLastThought = ev.text || APP.rawLastThought;
+          thBody.textContent = APP.rawLastThought || "(empty thought)";
+          thLbl.textContent = "Thought";
+          const tag = ev.stopped_reason === "etx" ? "ETX✓" : ev.stopped_reason || "done";
+          thMeta.textContent = `${ev.n_tokens ?? thCount} tok · ${tag}`;
+          if ($("pl-autocollapse-thought")?.checked) {
+            thDetails.open = false;
+          }
+        }
+      },
+      done: (ev) => {
+        const dt = Math.max(0.05, (performance.now() - t0) / 1000);
+        const st = ev.stats || {};
+        const nTok = st.n_tokens ?? txtCount;
+        const nTh = st.n_thought_tokens ?? thCount;
+        const tps = ((nTok + nTh) / dt).toFixed(1);
+        const parts = [`+${nTok} tok`];
+        if (nTh > 0) parts.push(`✦${nTh} th`);
+        parts.push(`${tps}/s`);
+        if (st.mean_bpb) parts.push(`BPB ${st.mean_bpb.toFixed(3)}`);
+        if (st.mean_entropy_bits) parts.push(`H ${st.mean_entropy_bits.toFixed(2)}b`);
+        parts.push(ev.stopped_reason || "done");
+        metaEl.textContent = parts.join(" · ");
+        if (ev.full_text != null) editor.value = ev.full_text;
+        APP.rawLastWire = ev.wire_prompt || APP.rawLastWire;
+        if (st.total_tokens != null) updatePlayCtxPill(st.total_tokens, st.context_size);
+        refreshWirePreview();
+        if (ev.saved_file) {
+          toast(`Saved generated/${ev.saved_file}`);
+          refreshStatus(true);
+        }
+      },
+    });
+  } catch (e) {
+    if (e.name !== "AbortError") toast(`Completion error: ${e.message}`, true);
+  } finally {
+    thDetails.classList.remove("streaming-thought");
+    thBody.classList.remove("is-streaming");
+    setPlayBusy(false);
+    refreshStatus(true);
+  }
+}
+
+function updateSysPreview() {
+  const v = ($("play-sys-input")?.value || "").trim();
+  const prev = $("play-sys-preview");
+  if (!prev) return;
+  prev.textContent = v ? (v.length > 72 ? v.slice(0, 72) + "…" : v) : "Empty (free conversation)";
+  refreshWirePreview();
+}
+
+function renderChatThread() {
+  const thread = $("play-chat-thread");
+  if (!thread) return;
+  const nearBottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 72;
+
+  if (!APP.chatMessages.length) {
+    const starters = APP.catalog?.chat_starters || [];
+    const chips = starters
+      .map(
+        (s, i) => `
+        <button class="starter-btn" data-si="${i}" type="button">
+          <strong>${esc(s.label)}</strong>
+          <span>${esc(s.prompt)}</span>
+        </button>`
+      )
+      .join("");
+    const thinkNote = APP.playThinking
+      ? "<strong>Thinking is ON</strong> — the model will reason privately in <code>&lt;|STX|&gt;thought</code> before replying."
+      : "Toggle <strong>✦ Thinking</strong> in the toolbar to watch internal <code>&lt;|STX|&gt;thought</code> reasoning before each reply.";
+    thread.innerHTML = `
+      <div class="chat-empty">
+        <div class="chat-empty-title">Papote ChatML Workbench</div>
+        <div class="chat-empty-sub">${thinkNote}</div>
+        <div class="chat-starters">${chips}</div>
+      </div>`;
+    thread.querySelectorAll(".starter-btn").forEach((b) => {
+      b.onclick = () => {
+        const s = starters[parseInt(b.dataset.si, 10)];
+        if (s) sendChatMessage(s.prompt);
+      };
+    });
+    $("btn-chat-regen").disabled = true;
+    return;
+  }
+
+  const roleLabel = ($("pl-asst-role")?.value || "assistant").trim() || "assistant";
+  thread.innerHTML = APP.chatMessages
+    .map((msg, idx) => {
+      const isUser = msg.role === "user";
+      const isEditing = APP.chatEditingIdx === idx;
+      const roleCls = isUser ? "role-user" : "role-assistant";
+      const lbl = isUser ? "User" : roleLabel;
+
+      if (isEditing) {
+        const thEdit = !isUser
+          ? `<label class="field"><span>Thought (optional)</span><textarea class="chat-edit-thought" rows="2">${esc(msg.thought || "")}</textarea></label>`
+          : "";
+        return `
+          <div class="chat-msg ${roleCls}" data-midx="${idx}">
+            <div class="chat-msg-head"><span class="chat-role-lbl">${esc(lbl)} · Editing</span></div>
+            <div class="chat-edit-area">
+              ${thEdit}
+              <textarea class="chat-edit-content" rows="3">${esc(msg.content || "")}</textarea>
+              <div class="btn-row-inline">
+                <button class="btn btn-sm btn-primary btn-chat-edit-save" data-midx="${idx}" type="button">Save</button>
+                ${isUser ? `<button class="btn btn-sm btn-secondary btn-chat-edit-resend" data-midx="${idx}" type="button">Save &amp; Send</button>` : ""}
+                <button class="btn btn-sm btn-ghost btn-chat-edit-cancel" type="button">Cancel</button>
+              </div>
+            </div>
+          </div>`;
+      }
+
+      let thoughtHtml = "";
+      const showThought = !isUser && (msg.thought || msg.streamingPhase === "thought");
+      if (showThought) {
+        const isStreamingTh = msg.streaming && msg.streamingPhase === "thought";
+        const isOpen = msg.thoughtOpen !== undefined ? msg.thoughtOpen : true;
+        const thTag = isStreamingTh
+          ? "Thinking..."
+          : msg.thoughtReason === "etx"
+            ? `${msg.thoughtTokens ?? 0} tok · ETX✓`
+            : msg.thoughtTokens != null
+              ? `${msg.thoughtTokens} tok · ${msg.thoughtReason || "done"}`
+              : "thought";
+        thoughtHtml = `
+          <details class="thought-details${isStreamingTh ? " streaming-thought" : ""}" data-th-idx="${idx}" ${isOpen ? "open" : ""}>
+            <summary class="thought-summary">
+              <span class="thought-title"><span class="think-spark" aria-hidden="true">✦</span> <span class="th-lbl">${isStreamingTh ? "Thinking..." : "Thought"}</span></span>
+              <span class="mono-sm muted th-meta">${esc(thTag)}</span>
+            </summary>
+            <div class="thought-body${isStreamingTh ? " is-streaming" : ""}">${esc(msg.thought || "")}</div>
+          </details>`;
+      }
+
+      const isStreamingTxt = msg.streaming && msg.streamingPhase === "text";
+      const metaBits = [];
+      if (!isUser && msg.stats) {
+        if (msg.stats.n_tokens != null) metaBits.push(`${msg.stats.n_tokens} tok`);
+        if (msg.stats.tps) metaBits.push(`${msg.stats.tps}/s`);
+        if (msg.stoppedEtx) metaBits.push("ETX✓");
+        else if (msg.stoppedReason && msg.stoppedReason !== "etx") metaBits.push(msg.stoppedReason);
+      }
+
+      const acts = !msg.streaming
+        ? `
+          <div class="chat-msg-actions">
+            ${!isUser ? `<button class="msg-act-btn btn-msg-regen" data-midx="${idx}" type="button" title="Regenerate this reply">Regen</button>` : ""}
+            <button class="msg-act-btn btn-msg-edit" data-midx="${idx}" type="button" title="Edit message">Edit</button>
+            <button class="msg-act-btn btn-msg-copy" data-midx="${idx}" type="button" title="Copy text">Copy</button>
+            <button class="msg-act-btn btn-msg-trace" data-midx="${idx}" type="button" title="Trace ChatML prompt up to this message in Attention X-Ray">Trace →</button>
+            <button class="msg-act-btn danger btn-msg-del" data-midx="${idx}" type="button" title="Delete message">✕</button>
+          </div>`
+        : `<span class="mono-sm muted">${msg.streamingPhase === "thought" ? "reasoning..." : "streaming..."}</span>`;
+
+      return `
+        <div class="chat-msg ${roleCls}" data-midx="${idx}">
+          <div class="chat-msg-head">
+            <span class="chat-role-lbl">${esc(lbl)}</span>
+            <span>${esc(metaBits.join(" · "))}</span>
+          </div>
+          ${thoughtHtml}
+          <div class="chat-content${isStreamingTxt ? " is-streaming" : ""}">${esc(msg.content || "")}</div>
+          <div class="chat-msg-foot">${acts}</div>
+        </div>`;
+    })
+    .join("");
+
+  // Bind collapse state & per-message actions
+  thread.querySelectorAll("details[data-th-idx]").forEach((det) => {
+    det.addEventListener("toggle", () => {
+      const i = parseInt(det.dataset.thIdx, 10);
+      if (APP.chatMessages[i]) APP.chatMessages[i].thoughtOpen = det.open;
+    });
+  });
+  thread.querySelectorAll(".btn-msg-regen").forEach((b) => {
+    b.onclick = () => regenerateChatAt(parseInt(b.dataset.midx, 10));
+  });
+  thread.querySelectorAll(".btn-msg-edit").forEach((b) => {
+    b.onclick = () => {
+      APP.chatEditingIdx = parseInt(b.dataset.midx, 10);
+      renderChatThread();
+    };
+  });
+  thread.querySelectorAll(".btn-chat-edit-cancel").forEach((b) => {
+    b.onclick = () => {
+      APP.chatEditingIdx = null;
+      renderChatThread();
+    };
+  });
+  thread.querySelectorAll(".btn-chat-edit-save").forEach((b) => {
+    b.onclick = () => {
+      const i = parseInt(b.dataset.midx, 10);
+      const card = thread.querySelector(`.chat-msg[data-midx="${i}"]`);
+      const txt = card?.querySelector(".chat-edit-content")?.value ?? "";
+      const thInp = card?.querySelector(".chat-edit-thought");
+      if (APP.chatMessages[i]) {
+        APP.chatMessages[i].content = txt;
+        if (thInp) APP.chatMessages[i].thought = thInp.value;
+      }
+      APP.chatEditingIdx = null;
+      renderChatThread();
+      refreshWirePreview();
+    };
+  });
+  thread.querySelectorAll(".btn-chat-edit-resend").forEach((b) => {
+    b.onclick = () => {
+      const i = parseInt(b.dataset.midx, 10);
+      const card = thread.querySelector(`.chat-msg[data-midx="${i}"]`);
+      const txt = (card?.querySelector(".chat-edit-content")?.value ?? "").trim();
+      if (!txt) return toast("Message cannot be empty.", true);
+      APP.chatMessages[i].content = txt;
+      APP.chatMessages = APP.chatMessages.slice(0, i + 1);
+      APP.chatEditingIdx = null;
+      renderChatThread();
+      runChatTurn();
+    };
+  });
+  thread.querySelectorAll(".btn-msg-copy").forEach((b) => {
+    b.onclick = async () => {
+      const i = parseInt(b.dataset.midx, 10);
+      const m = APP.chatMessages[i];
+      if (!m) return;
+      try {
+        await navigator.clipboard.writeText(m.content || "");
+        toast("Copied message.");
+      } catch {
+        toast("Copy failed.", true);
+      }
+    };
+  });
+  thread.querySelectorAll(".btn-msg-trace").forEach((b) => {
+    b.onclick = () => {
+      const i = parseInt(b.dataset.midx, 10);
+      const wire = formatChatWireText(i, false);
+      $("attn-prompt").value = wire;
+      $("attn-soh").checked = false;
+      switchTab("attn");
+      runTrace();
+    };
+  });
+  thread.querySelectorAll(".btn-msg-del").forEach((b) => {
+    b.onclick = () => {
+      const i = parseInt(b.dataset.midx, 10);
+      APP.chatMessages.splice(i, 1);
+      APP.chatEditingIdx = null;
+      renderChatThread();
+      refreshWirePreview();
+      setPlayBusy(false);
+    };
+  });
+
+  if (nearBottom) {
+    thread.scrollTop = thread.scrollHeight;
+  }
+  $("btn-chat-regen").disabled = APP.playGenerating || !APP.chatMessages.some((m) => m.role === "user");
+}
+
+function sendChatMessage(overrideText = null) {
+  if (APP.playGenerating) return;
+  const inp = $("play-chat-input");
+  const text = (overrideText != null ? overrideText : inp.value).trim();
+  if (!text) return;
+  if (overrideText == null) {
+    inp.value = "";
+    inp.style.height = "auto";
+  }
+  APP.chatEditingIdx = null;
+  APP.chatMessages.push({ role: "user", content: text });
+  renderChatThread();
+  refreshWirePreview();
+  runChatTurn();
+}
+
+function regenerateChatAt(idx) {
+  if (APP.playGenerating) return;
+  // Truncate from idx onward (keep everything before this assistant reply)
+  APP.chatMessages = APP.chatMessages.slice(0, idx);
+  if (!APP.chatMessages.length) {
+    renderChatThread();
+    return;
+  }
+  renderChatThread();
+  runChatTurn();
+}
+
+function regenerateLastChatTurn() {
+  if (APP.playGenerating || !APP.chatMessages.length) return;
+  const last = APP.chatMessages[APP.chatMessages.length - 1];
+  if (last.role === "assistant") {
+    APP.chatMessages.pop();
+  }
+  if (!APP.chatMessages.length) {
+    renderChatThread();
+    return;
+  }
+  renderChatThread();
+  runChatTurn();
+}
+
+async function runChatTurn() {
+  if (APP.playGenerating) return;
+  const apiMessages = buildChatWireMessages();
+  if (!apiMessages.length) return toast("Send a message first.", true);
+
+  const asstMsg = {
+    role: "assistant",
+    content: "",
+    thought: "",
+    thoughtTokens: 0,
+    thoughtReason: null,
+    thoughtOpen: true,
+    stoppedReason: null,
+    stoppedEtx: false,
+    stats: null,
+    streaming: true,
+    streamingPhase: APP.playThinking ? "thought" : "text",
+  };
+  APP.chatMessages.push(asstMsg);
+  const msgIdx = APP.chatMessages.length - 1;
+  setPlayBusy(true);
+  renderChatThread();
+
+  const thread = $("play-chat-thread");
+  thread.scrollTop = thread.scrollHeight;
+  const metaEl = $("play-chat-meta");
+  metaEl.textContent = APP.playThinking ? "Thinking..." : "Streaming...";
+
+  const payload = {
+    mode: "chat",
+    messages: apiMessages,
+    assistant_role: ($("pl-asst-role")?.value || "assistant").trim() || "assistant",
+    keep_thoughts: !!$("pl-keep-thoughts")?.checked,
+    ...collectPlayPayloadBase(),
+  };
+
+  const t0 = performance.now();
+  let thCount = 0;
+  let txtCount = 0;
+
+  const liveCard = () => thread.querySelector(`.chat-msg[data-midx="${msgIdx}"]`);
+  const scrollIfNearBottom = () => {
+    if (thread.scrollHeight - thread.scrollTop - thread.clientHeight < 96) {
+      thread.scrollTop = thread.scrollHeight;
+    }
+  };
+
+  try {
+    await consumeCompleteSSE(payload, {
+      start: (ev) => {
+        updatePlayCtxPill(ev.prompt_tokens, ev.context_size);
+        APP.chatLastWire = ev.wire_prompt || "";
+        refreshWirePreview();
+      },
+      phase: (ev) => {
+        asstMsg.streamingPhase = ev.phase;
+        if (ev.phase === "text") {
+          metaEl.textContent = "Replying...";
+          renderChatThread();
+        }
+      },
+      delta: (ev) => {
+        const dt = Math.max(0.05, (performance.now() - t0) / 1000);
+        const card = liveCard();
+        if (ev.phase === "thought") {
+          if (ev.text) asstMsg.thought += ev.text;
+          thCount = ev.n_tokens ?? thCount;
+          asstMsg.thoughtTokens = thCount;
+          if (card) {
+            const tb = card.querySelector(".thought-body");
+            const tm = card.querySelector(".th-meta");
+            if (tb) tb.textContent = asstMsg.thought;
+            if (tm) tm.textContent = `${thCount} tok · ${(thCount / dt).toFixed(1)}/s`;
+          }
+          metaEl.textContent = `✦ ${thCount} tok · ${(thCount / dt).toFixed(1)}/s`;
+        } else {
+          if (ev.text) asstMsg.content += ev.text;
+          txtCount = ev.n_tokens ?? txtCount;
+          if (card) {
+            const cb = card.querySelector(".chat-content");
+            if (cb) cb.textContent = asstMsg.content;
+          }
+          metaEl.textContent = `${txtCount} tok · ${((txtCount + thCount) / dt).toFixed(1)}/s`;
+        }
+        scrollIfNearBottom();
+      },
+      phase_done: (ev) => {
+        if (ev.phase === "thought") {
+          asstMsg.thought = ev.text ?? asstMsg.thought;
+          asstMsg.thoughtTokens = ev.n_tokens ?? thCount;
+          asstMsg.thoughtReason = ev.stopped_reason || "done";
+          if ($("pl-autocollapse-thought")?.checked) {
+            asstMsg.thoughtOpen = false;
+          }
+        }
+      },
+      done: (ev) => {
+        const dt = Math.max(0.05, (performance.now() - t0) / 1000);
+        const st = ev.stats || {};
+        const nTok = st.n_tokens ?? txtCount;
+        const nTh = st.n_thought_tokens ?? thCount;
+        const tps = ((nTok + nTh) / dt).toFixed(1);
+        asstMsg.content = ev.text != null ? ev.text : asstMsg.content.trim();
+        if (ev.thought != null) asstMsg.thought = ev.thought;
+        asstMsg.stoppedReason = ev.stopped_reason || "done";
+        asstMsg.stoppedEtx = !!ev.stopped_etx;
+        asstMsg.stats = { ...st, tps };
+        APP.chatLastWire = ev.wire_prompt || APP.chatLastWire;
+        if (st.total_tokens != null) updatePlayCtxPill(st.total_tokens, st.context_size);
+        metaEl.textContent = `${nTok} tok${nTh ? ` · ✦${nTh} th` : ""} · ${tps}/s`;
+        if (ev.saved_file) {
+          toast(`Saved generated/${ev.saved_file}`);
+          refreshStatus(true);
+        }
+      },
+    });
+  } catch (e) {
+    if (e.name !== "AbortError") {
+      toast(`Chat error: ${e.message}`, true);
+      if (!asstMsg.content && !asstMsg.thought) {
+        APP.chatMessages.pop();
+      }
+    }
+  } finally {
+    asstMsg.streaming = false;
+    asstMsg.streamingPhase = null;
+    setPlayBusy(false);
+    renderChatThread();
+    refreshWirePreview();
+    refreshStatus(true);
+  }
+}
+
+function initPlayInterface() {
+  // Mode & Thinking toggles
+  document.querySelectorAll("#play-mode-group .seg").forEach((b) => {
+    b.onclick = () => setPlayMode(b.dataset.pmode, true);
+  });
+  $("btn-play-think")?.addEventListener("click", () => {
+    setPlayThinking(!APP.playThinking, true);
+  });
+
+  // Sampler preset chips
+  document.querySelectorAll("#play-sampler-presets .chip").forEach((b) => {
+    b.onclick = () => applyPlaySamplerPreset(b.dataset.spreset);
+  });
+
+  // Sliders
+  const playSliders = [
+    ["pl-temp", "pl-val-temp", (v) => parseFloat(v).toFixed(2)],
+    ["pl-topp", "pl-val-topp", (v) => parseFloat(v).toFixed(2)],
+    ["pl-topk", "pl-val-topk", (v) => v],
+    ["pl-rep", "pl-val-rep", (v) => parseFloat(v).toFixed(2)],
+    ["pl-repwin", "pl-val-repwin", (v) => v],
+    ["pl-maxtok", "pl-val-maxtok", (v) => v],
+    ["pl-maxthink", "pl-val-maxthink", (v) => v],
+    ["pl-cfg", "pl-val-cfg", (v) => parseFloat(v).toFixed(1)],
+  ];
+  playSliders.forEach(([sId, vId, fn]) => {
+    $(sId)?.addEventListener("input", () => {
+      $(vId).textContent = fn($(sId).value);
+      document.querySelectorAll("#play-sampler-presets .chip").forEach((c) => c.classList.remove("active"));
+      updatePlaySamplerSummary();
+    });
+  });
+  updatePlaySamplerSummary();
+
+  // Wire preview drawer
+  $("btn-play-wire")?.addEventListener("click", () => {
+    $("play-wire-box")?.classList.toggle("hidden");
+    refreshWirePreview();
+  });
+  $("btn-close-wire")?.addEventListener("click", () => $("play-wire-box")?.classList.add("hidden"));
+  $("btn-copy-wire")?.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText($("play-wire-pre").textContent || "");
+      toast("Copied wire prompt.");
+    } catch {
+      toast("Copy failed.", true);
+    }
+  });
+
+  // Cross-tab handoffs (Complete & Chat -> Token X-Ray / Attention)
+  $("btn-play-to-xray")?.addEventListener("click", () => {
+    if (APP.playMode === "chat") {
+      const wire = formatChatWireText(null, APP.chatMessages.length > 0 && APP.chatMessages[APP.chatMessages.length - 1].role === "user");
+      $("gen-prompt").value = wire;
+      $("chk-soh").checked = false;
+    } else {
+      $("gen-prompt").value = $("play-raw-editor").value;
+      $("chk-soh").checked = !!$("pl-soh").checked;
+    }
+    switchTab("gen");
+    toast("Sent to Token X-Ray — press Generate to inspect per-token probabilities.");
+  });
+  $("btn-play-to-attn")?.addEventListener("click", () => {
+    if (APP.playMode === "chat") {
+      const wire = formatChatWireText(null, APP.chatMessages.length > 0 && APP.chatMessages[APP.chatMessages.length - 1].role === "user");
+      if (!wire.trim()) return toast("Add a message or system prompt first.", true);
+      $("attn-prompt").value = wire;
+      $("attn-soh").checked = false;
+    } else {
+      const txt = $("play-raw-editor").value;
+      if (!txt.trim()) return toast("Enter raw text first.", true);
+      $("attn-prompt").value = txt;
+      $("attn-soh").checked = !!$("pl-soh").checked;
+    }
+    switchTab("attn");
+    runTrace();
+  });
+
+  // Raw Completion buttons & shortcuts
+  $("btn-raw-complete")?.addEventListener("click", () => runRawComplete({ useLastPrefix: false }));
+  $("btn-raw-stop")?.addEventListener("click", stopPlayComplete);
+  $("btn-raw-regen")?.addEventListener("click", () => runRawComplete({ useLastPrefix: true }));
+  $("btn-raw-undo")?.addEventListener("click", () => {
+    if (APP.rawLastPrefix === null) return;
+    $("play-raw-editor").value = APP.rawLastPrefix;
+    APP.rawLastPrefix = null;
+    APP.rawLastThought = "";
+    APP.rawLastWire = "";
+    $("play-raw-thought-wrap")?.classList.add("hidden");
+    $("play-raw-meta").textContent = "Reverted last completion";
+    setPlayBusy(false);
+    refreshWirePreview();
+  });
+  $("btn-raw-copy")?.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText($("play-raw-editor").value);
+      toast("Copied completion text.");
+    } catch {
+      toast("Copy failed.", true);
+    }
+  });
+  $("btn-raw-clear")?.addEventListener("click", () => {
+    $("play-raw-editor").value = "";
+    APP.rawLastPrefix = null;
+    APP.rawLastThought = "";
+    APP.rawLastWire = "";
+    $("play-raw-thought-wrap")?.classList.add("hidden");
+    $("play-raw-meta").textContent = "Ctrl+Enter to complete";
+    setPlayBusy(false);
+    refreshWirePreview();
+  });
+  $("play-raw-editor")?.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      e.preventDefault();
+      runRawComplete({ useLastPrefix: false });
+    }
+  });
+  $("play-raw-editor")?.addEventListener("input", () => {
+    APP.rawLastWire = "";
+    refreshWirePreview();
+  });
+  $("pl-soh")?.addEventListener("change", refreshWirePreview);
+  $("pl-keep-thoughts")?.addEventListener("change", refreshWirePreview);
+  $("pl-asst-role")?.addEventListener("input", () => {
+    refreshWirePreview();
+    if (APP.playMode === "chat" && APP.chatMessages.length) renderChatThread();
+  });
+
+  // Chat controls & composer
+  $("play-sys-input")?.addEventListener("input", updateSysPreview);
+  $("btn-chat-send")?.addEventListener("click", () => sendChatMessage());
+  $("btn-chat-stop")?.addEventListener("click", stopPlayComplete);
+  $("btn-chat-regen")?.addEventListener("click", regenerateLastChatTurn);
+  $("btn-chat-new")?.addEventListener("click", () => {
+    if (APP.playGenerating) stopPlayComplete();
+    APP.chatMessages = [];
+    APP.chatEditingIdx = null;
+    APP.chatLastWire = "";
+    $("play-chat-meta").textContent = "";
+    updatePlayCtxPill(null, APP.status?.model?.context_size);
+    renderChatThread();
+    refreshWirePreview();
+  });
+  const chatInp = $("play-chat-input");
+  chatInp?.addEventListener("input", () => {
+    chatInp.style.height = "auto";
+    chatInp.style.height = `${Math.min(180, Math.max(44, chatInp.scrollHeight))}px`;
+  });
+  chatInp?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      sendChatMessage();
+    } else if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      e.preventDefault();
+      sendChatMessage();
+    }
+  });
+}
+
+// =========================================================================
+// TAB 2: TOKEN X-RAY
 // =========================================================================
 
 function tokenBgColor(tok) {
@@ -2756,6 +3721,7 @@ async function runRopeDiag() {
 async function init() {
   initTheme();
   initTabs();
+  initPlayInterface();
   initProbeSubtabs();
 
   // Bind sliders
@@ -2871,11 +3837,12 @@ async function init() {
     if (document.visibilityState === "visible") renderRuntimeIndicators();
   }, 1000);
   setInterval(() => {
-    if (document.visibilityState === "visible" && !APP.generating && !APP.uploadXhr) {
+    if (document.visibilityState === "visible" && !APP.generating && !APP.playGenerating && !APP.uploadXhr) {
       refreshStatus(true);
     }
   }, 20000);
   if (isPhoneViewport()) {
+    $("play-settings-details")?.removeAttribute("open");
     $("sampler-details")?.removeAttribute("open");
     $("saved-box")?.removeAttribute("open");
   }
@@ -2884,6 +3851,7 @@ async function init() {
     if (!isMobileViewport()) closeTokenSheet();
     if (!isPhoneViewport()) {
       setTopbarDrawer(false);
+      $("play-settings-details")?.setAttribute("open", "");
       $("sampler-details")?.setAttribute("open", "");
     }
     const nowNarrow = window.innerWidth <= 640;
@@ -3001,13 +3969,45 @@ async function init() {
     const [_, catalog] = await Promise.all([refreshStatus(), apiJson("/api/probes/catalog")]);
     APP.catalog = catalog;
 
-    // Prompt presets
-    $("prompt-presets").innerHTML = (catalog.prompt_presets || [])
-      .map((p, i) => `<button class="chip" data-pi="${i}">${esc(p.label)}</button>`)
+    // Prompt presets (Token X-Ray + Main Raw Completion)
+    const presetHtml = (catalog.prompt_presets || [])
+      .map((p, i) => `<button class="chip" data-pi="${i}" type="button">${esc(p.label)}</button>`)
       .join("");
+    $("prompt-presets").innerHTML = presetHtml;
     $("prompt-presets").querySelectorAll(".chip").forEach((b) => {
       b.onclick = () => { $("gen-prompt").value = catalog.prompt_presets[parseInt(b.dataset.pi, 10)].prompt; };
     });
+    const rawPresetsEl = $("play-raw-presets");
+    if (rawPresetsEl) {
+      rawPresetsEl.innerHTML = presetHtml;
+      rawPresetsEl.querySelectorAll(".chip").forEach((b) => {
+        b.onclick = () => {
+          $("play-raw-editor").value = catalog.prompt_presets[parseInt(b.dataset.pi, 10)].prompt;
+          APP.rawLastPrefix = null;
+          APP.rawLastThought = "";
+          APP.rawLastWire = "";
+          $("play-raw-thought-wrap")?.classList.add("hidden");
+          setPlayBusy(false);
+          refreshWirePreview();
+        };
+      });
+    }
+
+    // Chat system presets & starters
+    const sysPresetsEl = $("play-sys-presets");
+    if (sysPresetsEl) {
+      sysPresetsEl.innerHTML = (catalog.chat_system_presets || [])
+        .map((p, i) => `<button class="chip" data-spi="${i}" type="button">${esc(p.label)}</button>`)
+        .join("");
+      sysPresetsEl.querySelectorAll(".chip").forEach((b) => {
+        b.onclick = () => {
+          const pr = catalog.chat_system_presets[parseInt(b.dataset.spi, 10)];
+          $("play-sys-input").value = pr.system || "";
+          updateSysPreview();
+        };
+      });
+    }
+    renderChatThread();
 
     // DLA presets
     $("dla-presets").innerHTML = (catalog.dla_presets || [])

@@ -497,3 +497,238 @@ def test_weights_manager_auth_idle_unload_autowake_and_assets(tmp_path, monkeypa
             server.STATE.idle_timeout_s,
         ) = prev
         server.STATE._refresh_snapshot_locked()
+
+
+def test_complete_interface_raw_chat_and_thinking_end_to_end(inspector_client):
+    import threading
+    from papote.chatml import ETX_TOKEN, STX_TOKEN, get_chatml_token_ids
+    from papote.inspector import stream_chat_complete, stream_complete_raw
+
+    client, model, bpe, _ckpt_path = inspector_client
+
+    # 1. Main UI renders Tab 1 "Complete & Chat" active by default
+    html_body = client.get("/").get_data(as_text=True)
+    assert 'data-tab="complete"' in html_body
+    assert 'id="tab-complete" class="tab-panel active"' in html_body
+    assert 'id="btn-play-think"' in html_body
+
+    # 2. Catalog exposes chat system presets and starters
+    cat = client.get("/api/probes/catalog").get_json()
+    assert len(cat["chat_system_presets"]) >= 4
+    assert len(cat["chat_starters"]) >= 3
+
+    # 3. Capability detection reflects chatml / supports_think metadata
+    base_sum = model_summary(model, bpe, "santa_base.pt", {"model_spec": "santa-tiny"})
+    assert base_sum["has_chatml_tokens"] is True
+    assert base_sum["supports_chat"] is False
+    assert base_sum["supports_think"] is False
+
+    post_sum = model_summary(
+        model,
+        bpe,
+        "santa-L8-d1024-v3-1.97Btoks-post.pt",
+        {"model_spec": "santa-l-wide", "chatml": True, "supports_think": True, "stage": "post"},
+    )
+    assert post_sum["supports_chat"] is True
+    assert post_sum["supports_think"] is True
+
+    # 4. Raw completion via /api/complete/stream (thinking=False and thinking=True)
+    def _parse_sse(resp):
+        lines = [ln for ln in resp.get_data(as_text=True).splitlines() if ln.startswith("data: ")]
+        return [json.loads(ln[6:]) for ln in lines]
+
+    r_raw = client.post(
+        "/api/complete/stream",
+        json={
+            "mode": "raw",
+            "prompt": "Bonjour",
+            "thinking": False,
+            "max_new_tokens": 6,
+            "temperature": 0.0,
+            "seed": 11,
+            "save": True,
+        },
+    )
+    assert r_raw.status_code == 200
+    evs_raw = _parse_sse(r_raw)
+    assert evs_raw[0]["type"] == "start" and evs_raw[0]["mode"] == "raw"
+    assert evs_raw[-1]["type"] == "done" and "saved_file" in evs_raw[-1]
+    assert evs_raw[-1]["full_text"].startswith("Bonjour")
+
+    r_raw_th = client.post(
+        "/api/complete/stream",
+        json={
+            "mode": "raw",
+            "prompt": "Bonjour",
+            "thinking": True,
+            "max_thought_tokens": 4,
+            "max_new_tokens": 5,
+            "temperature": 0.7,
+            "seed": 13,
+        },
+    )
+    assert r_raw_th.status_code == 200
+    evs_raw_th = _parse_sse(r_raw_th)
+    phases = [e["phase"] for e in evs_raw_th if e["type"] == "phase"]
+    assert phases == ["thought", "text"]
+    assert any(e["type"] == "phase_done" and e["phase"] == "thought" for e in evs_raw_th)
+    assert evs_raw_th[-1]["type"] == "done"
+    assert STX_TOKEN in evs_raw_th[-1]["wire_prompt"] and "thought\n" in evs_raw_th[-1]["wire_prompt"]
+
+    # 5. Chat mode via /api/complete/stream and /api/chat/stream (thinking=False & thinking=True)
+    chat_msgs = [
+        {"role": "system", "content": "Un café à Paris."},
+        {"role": "user", "content": "Salut !"},
+    ]
+    r_chat = client.post(
+        "/api/chat/stream",
+        json={
+            "messages": chat_msgs,
+            "thinking": False,
+            "max_new_tokens": 5,
+            "temperature": 0.7,
+            "seed": 17,
+        },
+    )
+    assert r_chat.status_code == 200
+    evs_chat = _parse_sse(r_chat)
+    assert evs_chat[0]["type"] == "start" and evs_chat[0]["mode"] == "chat"
+    assert evs_chat[-1]["type"] == "done"
+    assert f"{STX_TOKEN}system\nUn café à Paris.{ETX_TOKEN}\n" in evs_chat[-1]["wire_prompt"]
+
+    r_chat_th = client.post(
+        "/api/complete/stream",
+        json={
+            "mode": "chat",
+            "messages": chat_msgs + [
+                {"role": "assistant", "thought": "Je dois répondre poliment.", "content": "Bonsoir !"},
+                {"role": "user", "content": "Tu vas bien ?"},
+            ],
+            "thinking": True,
+            "keep_thoughts": True,
+            "max_thought_tokens": 5,
+            "max_new_tokens": 6,
+            "temperature": 0.7,
+            "repeat_penalty": 1.08,
+            "seed": 19,
+            "save": True,
+        },
+    )
+    assert r_chat_th.status_code == 200
+    evs_cth = _parse_sse(r_chat_th)
+    assert [e["phase"] for e in evs_cth if e["type"] == "phase"] == ["thought", "text"]
+    assert evs_cth[-1]["type"] == "done" and "saved_file" in evs_cth[-1]
+    assert f"{STX_TOKEN}thought\nJe dois répondre poliment.{ETX_TOKEN}\n" in evs_cth[-1]["wire_prompt"]
+
+    # 6. Stop-event cancellation during thinking skips reply phase cleanly
+    stop_ev = threading.Event()
+    stop_ev.set()
+    stopped_evs = list(
+        stream_chat_complete(
+            model,
+            bpe,
+            chat_msgs,
+            thinking=True,
+            max_thought_tokens=8,
+            max_new_tokens=8,
+            stop_event=stop_ev,
+        )
+    )
+    assert [e["phase"] for e in stopped_evs if e["type"] == "phase"] == ["thought"]
+    assert stopped_evs[-1]["type"] == "done" and stopped_evs[-1]["stopped_reason"] == "stopped"
+
+    # 7. Forced <|ETX|> stops cleanly in both thought & assistant phases even with repeat_penalty > 1
+    tids = get_chatml_token_ids(bpe)
+    orig_bias = model.token_embedding.unembed.bias.detach().clone()
+    try:
+        with torch.no_grad():
+            model.token_embedding.unembed.bias.fill_(-10.0)
+            model.token_embedding.unembed.bias[tids["etx"]] = 20.0
+        etx_evs = list(
+            stream_chat_complete(
+                model,
+                bpe,
+                chat_msgs,
+                thinking=True,
+                max_thought_tokens=8,
+                max_new_tokens=8,
+                temperature=0.0,
+                repeat_penalty=1.30,
+            )
+        )
+        th_done = next(e for e in etx_evs if e["type"] == "phase_done")
+        assert th_done["stopped_reason"] == "etx" and th_done["n_tokens"] == 0
+        assert etx_evs[-1]["stopped_etx"] is True and etx_evs[-1]["stats"]["n_tokens"] == 0
+    finally:
+        with torch.no_grad():
+            model.token_embedding.unembed.bias.copy_(orig_bias)
+
+    # 8. Raw stop_sequences truncates cleanly without leaking the stop sequence
+    first_evs = list(
+        stream_complete_raw(
+            model, bpe, "Bonjour", thinking=False, max_new_tokens=6, temperature=0.0, seed=5
+        )
+    )
+    gen_sample = first_evs[-1]["text"]
+    if len(gen_sample) >= 2:
+        stop_s = gen_sample[1:2]
+        trunc_evs = list(
+            stream_complete_raw(
+                model,
+                bpe,
+                "Bonjour",
+                thinking=False,
+                max_new_tokens=6,
+                temperature=0.0,
+                seed=5,
+                stop_sequences=[stop_s],
+            )
+        )
+        assert trunc_evs[-1]["stopped_reason"] == "stop_sequence"
+        assert stop_s not in trunc_evs[-1]["text"]
+        streamed_concat = "".join(e["text"] for e in trunc_evs if e["type"] == "delta")
+        assert streamed_concat == trunc_evs[-1]["text"]
+
+
+def test_safetensors_preserves_chat_and_think_metadata(tmp_path):
+    from papote.model import convert_checkpoint_to_safetensors, load_checkpoint, peek_safetensors_metadata
+
+    bpe = BPE.load(str(Path(__file__).with_name("bpe.json")))
+    model = _make_tiny_santa(bpe)
+    pt_path = tmp_path / "tiny_post.pt"
+    torch.save(
+        {
+            "model_spec": "custom-tiny",
+            "cfg": {
+                "hidden_size": 32,
+                "num_layers": 2,
+                "num_heads": 4,
+                "head_size": 8,
+                "dense_residual": True,
+                "gate_mode": "elementwise",
+                "post_gate": "feat64",
+                "post_gate_mul": True,
+                "post_gate_act": "sigmoid",
+                "post_gate_norm": False,
+            },
+            "vocab_size": bpe.vocab_size(),
+            "context_size": 64,
+            "bpe": bpe.state_dict(),
+            "chatml": True,
+            "supports_think": True,
+            "stage": "post",
+            "state_dict": {k: v.to(torch.bfloat16) for k, v in model.state_dict().items()},
+        },
+        pt_path,
+    )
+    st_path = tmp_path / "tiny_post.safetensors"
+    peek = convert_checkpoint_to_safetensors(pt_path, st_path, dtype=torch.bfloat16)
+    assert peek["chatml"] is True
+    assert peek["supports_think"] is True
+    assert peek["stage"] == "post"
+
+    peek2 = peek_safetensors_metadata(st_path)
+    assert peek2["chatml"] is True and peek2["supports_think"] is True
+
+    _m, _b, ck = load_checkpoint(st_path, device="cpu", dtype=torch.bfloat16, return_ckpt=True, allow_pickle=False)
+    assert ck["chatml"] is True and ck["supports_think"] is True

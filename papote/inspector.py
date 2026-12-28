@@ -21,6 +21,14 @@ import torch
 import torch.nn.functional as F
 
 from papote.bpe import BPE
+from papote.chatml import (
+    ETX_TOKEN,
+    STX_TOKEN,
+    encode_chatml_messages,
+    format_chatml,
+    get_chatml_token_ids,
+    normalize_im_aliases,
+)
 from papote.data_utils import NFKC
 from papote.eval import (
     eval_papote_calibration,
@@ -115,6 +123,52 @@ DLA_PRESETS: list[dict[str, str]] = [
     },
 ]
 
+CHAT_SYSTEM_PRESETS: list[dict[str, str]] = [
+    {
+        "label": "Libre (vide)",
+        "system": "",
+    },
+    {
+        "label": "Café · Retrouvailles",
+        "system": "Un petit café pluvieux rue Saint-Denis à Paris. Claire et Julien se retrouvent après trois ans de silence.",
+    },
+    {
+        "label": "Enquête · Bureau",
+        "system": "Un bureau enfumé tard le soir. Un inspecteur interroge un témoin nerveux au sujet d'une lettre disparue.",
+    },
+    {
+        "label": "Fantasy · Citadelle",
+        "system": "Dans les archives souterraines d'une vieille citadelle éclairées à la bougie. Un archiviste discute avec un jeune apprenti.",
+    },
+    {
+        "label": "Salon · Secret",
+        "system": "Un salon silencieux un soir d'orage. Deux proches évoquent un secret qu'ils se cachent depuis des années.",
+    },
+    {
+        "label": "Assistant · Français",
+        "system": "Tu es un interlocuteur francophone attentif, clair et naturel. Tu réponds en français.",
+    },
+]
+
+CHAT_STARTERS: list[dict[str, str]] = [
+    {
+        "label": "Retrouvailles",
+        "prompt": "Tu n'as pas changé. Tu sais pourquoi je t'ai demandé de venir ce soir ?",
+    },
+    {
+        "label": "Sally-Anne (ToM)",
+        "prompt": "Claire range sa bague dans le tiroir puis sort. Julien la cache dans son manteau. Quand Claire rentre, où cherche-t-elle d'abord ?",
+    },
+    {
+        "label": "Lettre mystérieuse",
+        "prompt": "J'ai trouvé cette lettre glissée sous ma porte ce matin. Tu reconnais l'écriture ?",
+    },
+    {
+        "label": "Trois heures avant le train",
+        "prompt": "Si on avait trois heures devant nous avant le départ du train, tu voudrais aller où ?",
+    },
+]
+
 
 def discover_checkpoints(
     root: Path | str = ".",
@@ -192,12 +246,56 @@ def discover_checkpoints(
                 item["context_size"] = meta.get("context_size")
                 item["has_bpe"] = meta.get("has_bpe")
                 item["dtype"] = meta.get("dtype")
+                if meta.get("supports_think") is not None:
+                    item["supports_think"] = bool(meta.get("supports_think"))
+                if meta.get("chatml") or str(meta.get("chat_format", "")).startswith("papote_chatml"):
+                    item["supports_chat"] = True
                 if meta.get("dtype") in ("bf16", "bfloat16"):
                     item["is_bf16"] = True
             except Exception:
                 pass
         out.append(item)
     return out
+
+
+def detect_model_capabilities(
+    bpe: BPE | None,
+    ckpt_path: str | None = None,
+    ckpt_meta: dict | None = None,
+) -> dict:
+    """Detect ChatML and Thinking capabilities from tokenizer tokens, checkpoint metadata, and filename."""
+    has_chatml_tokens = bool(
+        bpe is not None
+        and bpe.token_to_id(STX_TOKEN) is not None
+        and bpe.token_to_id(ETX_TOKEN) is not None
+    )
+    meta = ckpt_meta or {}
+    stage = str(meta.get("stage") or meta.get("post_stage") or "")
+    stage_low = stage.lower()
+    chat_format = str(meta.get("chat_format") or "")
+    fname_low = Path(ckpt_path).name.lower() if ckpt_path else ""
+
+    meta_chat = (
+        bool(meta.get("chatml"))
+        or chat_format.startswith("papote_chatml")
+        or any(k in stage_low for k in ("chat", "post", "think", "quietstar", "groupchat"))
+    )
+    meta_think = bool(meta.get("supports_think")) or any(
+        k in stage_low for k in ("think", "quietstar", "post")
+    )
+
+    name_chat = any(k in fname_low for k in ("-post", "_post", "chat", "think", "quietstar", "groupchat"))
+    name_think = any(k in fname_low for k in ("-post", "_post", "think", "quietstar"))
+
+    supports_chat = has_chatml_tokens and (meta_chat or name_chat)
+    supports_think = has_chatml_tokens and (meta_think or name_think)
+    return {
+        "has_chatml_tokens": has_chatml_tokens,
+        "supports_chat": supports_chat,
+        "supports_think": supports_think,
+        "stage": stage or None,
+        "chat_format": chat_format or ("papote_chatml_stx_etx_v1" if supports_chat else None),
+    }
 
 
 def model_summary(
@@ -232,6 +330,7 @@ def model_summary(
         }
 
     rope_base = float(sa0.rotary.base) if hasattr(sa0.rotary, "base") else None
+    caps = detect_model_capabilities(bpe, ckpt_path, ckpt_meta)
     return {
         "loaded": True,
         "ckpt_path": ckpt_path,
@@ -259,6 +358,7 @@ def model_summary(
         "params_total_m": round(tot_p / 1e6, 2),
         "params_backbone_m": round(bb_p / 1e6, 2),
         "vram": vram,
+        **caps,
     }
 
 
@@ -277,6 +377,7 @@ def _apply_sampling_filters(
     repeat_penalty: float,
     repeat_window: int,
     forbidden_ids: list[int] | None = None,
+    exclude_penalty_ids: set[int] | tuple[int, ...] | None = None,
 ) -> torch.Tensor:
     """Apply repetition penalty, top-k, top-p, typical-p, and temperature to raw 1D logits."""
     lg = logits.clone()
@@ -284,9 +385,10 @@ def _apply_sampling_filters(
         lg[forbidden_ids] = -float("inf")
 
     if repeat_penalty > 1.0 and history:
+        excl = set(exclude_penalty_ids) if exclude_penalty_ids else set()
         win = set(history[-max(1, repeat_window) :])
         for tid in win:
-            if 0 <= tid < lg.numel():
+            if tid not in excl and 0 <= tid < lg.numel():
                 if lg[tid] > 0:
                     lg[tid] = lg[tid] / repeat_penalty
                 else:
@@ -558,6 +660,613 @@ def stream_generate_rich(
             "mean_entropy_bits": round(float(np.mean(ent_list)), 3) if ent_list else 0.0,
             "mean_surprisal_bits": round(float(np.mean(surp_list)), 3) if surp_list else 0.0,
             **tm,
+        },
+    }
+
+
+def _normalize_chat_messages(
+    messages: list[dict | tuple[str, str]],
+    *,
+    keep_thoughts: bool = True,
+) -> list[tuple[str, str]]:
+    """Flatten chat message payloads (including optional ``thought`` fields) into ``(role, content)`` pairs."""
+    nfkc = NFKC()
+    out: list[tuple[str, str]] = []
+    for item in messages:
+        if isinstance(item, dict):
+            role = str(item.get("role", "")).strip().lower()
+            content = nfkc(normalize_im_aliases(str(item.get("content", ""))))
+            thought = nfkc(normalize_im_aliases(str(item.get("thought", "")))) if item.get("thought") else ""
+        else:
+            role = str(item[0]).strip().lower()
+            content = nfkc(normalize_im_aliases(str(item[1])))
+            thought = ""
+        if not role:
+            continue
+        if role == "system":
+            if content.strip():
+                out.append(("system", content.strip()))
+            continue
+        if role == "thought":
+            if keep_thoughts and content.strip():
+                out.append(("thought", content.strip()))
+            continue
+        if role == "assistant" and keep_thoughts and thought.strip():
+            out.append(("thought", thought.strip()))
+        if content or role != "system":
+            out.append((role, content))
+    return out
+
+
+def _stream_phase(
+    model: Transformer,
+    bpe: BPE,
+    cache,
+    ids: list[int],
+    *,
+    phase: str,
+    max_new_tokens: int,
+    stop_token_id: int | None,
+    stop_reason_name: str,
+    forbidden_ids: list[int],
+    exclude_penalty_ids: set[int],
+    temperature: float,
+    top_k: int,
+    top_p: float,
+    typical_p: float | None,
+    repeat_penalty: float,
+    repeat_window: int,
+    gen: torch.Generator,
+    amp_ctx,
+    ctx: int,
+    bl: list[int],
+    stop_sequences: list[str] | None = None,
+    u_cache=None,
+    cfg: float = 1.0,
+    has_soh: bool = False,
+    soh_id: int | None = None,
+    stop_event: threading.Event | None = None,
+    repeat_on_gen_only: bool = False,
+    prepend_sep_nl: bool = False,
+):
+    """Stream one KV-cached generation phase with UTF-8 boundary & stop-sequence safety."""
+    stop_seqs = [s for s in (stop_sequences or []) if isinstance(s, str) and len(s) > 0]
+    hold = (max(len(s) for s in stop_seqs) - 1) if stop_seqs else 0
+
+    gen_ids: list[int] = []
+    ent_list: list[float] = []
+    surp_list: list[float] = []
+    tot_nats = 0.0
+    tot_bytes = 0
+    emitted_len = 0
+    stopped_reason = "max_tokens"
+    final_text = ""
+
+    for _step in range(max_new_tokens):
+        if stop_event is not None and stop_event.is_set():
+            stopped_reason = "stopped"
+            break
+        win = ids[-ctx:]
+        with amp_ctx:
+            raw_logits = cache.step_window(model, win, last_only=True)[0, 0].float().cpu()
+
+        eff_logits = raw_logits
+        if cfg != 1.0 and u_cache is not None and len(gen_ids) >= 3:
+            u_win = ([soh_id] if (has_soh and soh_id is not None) else []) + gen_ids[-(ctx - 1) :]
+            with amp_ctx:
+                u_logits = u_cache.step_window(model, u_win, last_only=True)[0, 0].float().cpu()
+            eff_logits = cfg * F.log_softmax(raw_logits, dim=-1) + (1.0 - cfg) * F.log_softmax(u_logits, dim=-1)
+
+        raw_log_p = F.log_softmax(raw_logits, dim=-1)
+        raw_probs = raw_log_p.exp()
+        ent_bits = float(-(raw_probs * raw_log_p).sum().item() / LN2)
+
+        rep_hist = gen_ids if repeat_on_gen_only else ids
+        filt_logits = _apply_sampling_filters(
+            eff_logits,
+            rep_hist,
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            typical_p=typical_p,
+            repeat_penalty=repeat_penalty,
+            repeat_window=repeat_window,
+            forbidden_ids=forbidden_ids,
+            exclude_penalty_ids=exclude_penalty_ids,
+        )
+        if temperature <= 0.0:
+            nxt = int(filt_logits.argmax().item())
+        else:
+            samp_probs = F.softmax(filt_logits, dim=-1)
+            nxt = int(torch.multinomial(samp_probs, 1, generator=gen).item())
+
+        if stop_token_id is not None and nxt == stop_token_id:
+            stopped_reason = stop_reason_name
+            break
+
+        prob_raw = float(raw_probs[nxt].item())
+        surp_nats = float(-raw_log_p[nxt].item())
+        surp_bits = surp_nats / LN2
+        nbytes = bl[nxt] if nxt < len(bl) else 1
+        bpb_v = surp_bits / max(1, nbytes)
+
+        tot_nats += surp_nats
+        tot_bytes += max(1, nbytes)
+        surp_list.append(surp_bits)
+        ent_list.append(ent_bits)
+
+        ids.append(nxt)
+        gen_ids.append(nxt)
+
+        decoded = bpe.decode_text(gen_ids)
+        vis = ("\n" + decoded) if (prepend_sep_nl and decoded and not decoded.startswith(("\n", " ", "\t"))) else decoded
+
+        if stop_seqs:
+            hit_pos = None
+            for seq in stop_seqs:
+                p = vis.find(seq)
+                if p != -1 and (hit_pos is None or p < hit_pos):
+                    hit_pos = p
+            if hit_pos is not None:
+                final_text = vis[:hit_pos]
+                if len(final_text) > emitted_len:
+                    yield {
+                        "type": "delta",
+                        "phase": phase,
+                        "id": nxt,
+                        "text": final_text[emitted_len:],
+                        "n_tokens": len(gen_ids),
+                        "prob": round(prob_raw, 5),
+                        "entropy_bits": round(ent_bits, 3),
+                        "bpb": round(bpb_v, 3),
+                    }
+                    emitted_len = len(final_text)
+                stopped_reason = "stop_sequence"
+                break
+
+        limit = len(vis)
+        while limit > emitted_len and vis[limit - 1] == "\ufffd":
+            limit -= 1
+        if hold > 0:
+            limit = min(limit, max(emitted_len, len(vis) - hold))
+        delta = vis[emitted_len:limit]
+        emitted_len = limit
+
+        yield {
+            "type": "delta",
+            "phase": phase,
+            "id": nxt,
+            "text": delta,
+            "n_tokens": len(gen_ids),
+            "prob": round(prob_raw, 5),
+            "entropy_bits": round(ent_bits, 3),
+            "bpb": round(bpb_v, 3),
+        }
+
+    if stopped_reason != "stop_sequence":
+        decoded = bpe.decode_text(gen_ids)
+        final_text = (
+            ("\n" + decoded)
+            if (prepend_sep_nl and decoded and not decoded.startswith(("\n", " ", "\t")))
+            else decoded
+        )
+        if len(final_text) > emitted_len:
+            yield {
+                "type": "delta",
+                "phase": phase,
+                "id": None,
+                "text": final_text[emitted_len:],
+                "n_tokens": len(gen_ids),
+                "prob": None,
+                "entropy_bits": None,
+                "bpb": None,
+            }
+
+    return {
+        "ids": gen_ids,
+        "text": final_text,
+        "stopped_reason": stopped_reason,
+        "tot_nats": tot_nats,
+        "tot_bytes": tot_bytes,
+        "ent_list": ent_list,
+        "surp_list": surp_list,
+    }
+
+
+@torch.no_grad()
+def stream_complete_raw(
+    model: Transformer,
+    bpe: BPE,
+    prompt: str,
+    *,
+    thinking: bool = False,
+    max_new_tokens: int = 200,
+    max_thought_tokens: int = 128,
+    temperature: float = 0.75,
+    top_p: float = 0.90,
+    top_k: int = 50,
+    typical_p: float | None = None,
+    repeat_penalty: float = 1.06,
+    repeat_window: int = 48,
+    cfg: float = 1.0,
+    seed: int | None = None,
+    prepend_soh: bool = True,
+    stop_sequences: list[str] | None = None,
+    stop_event: threading.Event | None = None,
+) -> Iterator[dict]:
+    """Stream raw text completion with optional ``<|STX|>thought...<|ETX|>`` thinking phase."""
+    model.eval()
+    device = next(model.parameters()).device
+    ctx = int(model.context_size.item())
+    bl = bpe.token_byte_lengths()
+    soh = bpe.token_to_id("<|SOH|>")
+    eot = bpe.token_to_id("<|EOT|>")
+    nul = bpe.token_to_id("<|NUL|>")
+    stx = bpe.token_to_id(STX_TOKEN)
+    etx = bpe.token_to_id(ETX_TOKEN)
+
+    if thinking and (stx is None or etx is None):
+        raise ValueError("Thinking mode requires <|STX|> and <|ETX|> special tokens in the tokenizer.")
+
+    clean_prompt = NFKC()(normalize_im_aliases(prompt))
+    prompt_ids = list(bpe.encode_text(clean_prompt))
+    has_soh = prepend_soh and soh is not None and (not prompt_ids or prompt_ids[0] != soh)
+    ids = ([soh] if has_soh else []) + prompt_ids
+    if not ids:
+        if soh is not None:
+            ids = [soh]
+            has_soh = True
+        else:
+            raise ValueError("Prompt cannot be empty when tokenizer lacks <|SOH|>.")
+    prompt_tok_count = len(ids)
+
+    gen = torch.Generator(device="cpu")
+    used_seed = int(seed) if seed is not None else int(torch.randint(0, 2**31 - 1, (1,)).item())
+    gen.manual_seed(used_seed)
+    amp_ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16) if device.type == "cuda" else nullcontext()
+
+    cache = model.make_kv_cache(1, max_seq_len=ctx, device=device)
+    u_cache = model.make_kv_cache(1, max_seq_len=ctx, device=device) if (cfg != 1.0 and not thinking) else None
+
+    wire_prompt = (f"<|SOH|>{clean_prompt}" if has_soh else clean_prompt)
+    yield {
+        "type": "start",
+        "mode": "raw",
+        "thinking": bool(thinking),
+        "seed": used_seed,
+        "prompt_tokens": prompt_tok_count,
+        "context_size": ctx,
+        "prepend_soh": has_soh,
+        "wire_prompt": wire_prompt,
+    }
+
+    thought_text = ""
+    thought_ids: list[int] = []
+    thought_reason: str | None = None
+    needs_sep_nl = False
+
+    if thinking:
+        assert stx is not None and etx is not None
+        needs_sep_nl = bool(clean_prompt) and not clean_prompt.endswith("\n")
+        th_bridge = f"{STX_TOKEN}thought\n" if not needs_sep_nl else f"\n{STX_TOKEN}thought\n"
+        ids.extend(bpe.encode_text(th_bridge))
+        wire_prompt += th_bridge
+
+        yield {"type": "phase", "phase": "thought"}
+        th_forbid = [tid for tid in (nul, soh, stx, eot) if tid is not None]
+        th_res = yield from _stream_phase(
+            model,
+            bpe,
+            cache,
+            ids,
+            phase="thought",
+            max_new_tokens=max_thought_tokens,
+            stop_token_id=etx,
+            stop_reason_name="etx",
+            forbidden_ids=th_forbid,
+            exclude_penalty_ids={etx},
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            typical_p=typical_p,
+            repeat_penalty=repeat_penalty,
+            repeat_window=repeat_window,
+            gen=gen,
+            amp_ctx=amp_ctx,
+            ctx=ctx,
+            bl=bl,
+            stop_event=stop_event,
+            repeat_on_gen_only=True,
+        )
+        thought_ids = th_res["ids"]
+        thought_text = th_res["text"].strip()
+        thought_reason = th_res["stopped_reason"]
+        yield {
+            "type": "phase_done",
+            "phase": "thought",
+            "text": thought_text,
+            "n_tokens": len(thought_ids),
+            "stopped_reason": thought_reason,
+        }
+
+        if thought_reason == "stopped":
+            yield {
+                "type": "done",
+                "mode": "raw",
+                "stopped_reason": "stopped",
+                "stopped_etx": False,
+                "thought": thought_text,
+                "text": "",
+                "full_text": clean_prompt,
+                "wire_prompt": wire_prompt + thought_text,
+                "stats": {
+                    "n_tokens": 0,
+                    "n_thought_tokens": len(thought_ids),
+                    "prompt_tokens": prompt_tok_count,
+                    "total_tokens": len(ids),
+                    "context_size": ctx,
+                    "mean_bpb": 0.0,
+                    "mean_entropy_bits": round(float(np.mean(th_res["ent_list"])), 3) if th_res["ent_list"] else 0.0,
+                    "mean_surprisal_bits": round(float(np.mean(th_res["surp_list"])), 3) if th_res["surp_list"] else 0.0,
+                },
+            }
+            return
+
+        # Close thought block on the same KV+Canon cache and resume raw prose
+        close_bridge = f"{ETX_TOKEN}\n"
+        ids.extend([etx] + bpe.encode_text("\n"))
+        wire_prompt += th_res["text"] + close_bridge
+
+    yield {"type": "phase", "phase": "text"}
+    txt_forbid = [tid for tid in (nul, soh, stx, etx) if tid is not None]
+    excl_pen = {tid for tid in (eot, etx) if tid is not None}
+    txt_res = yield from _stream_phase(
+        model,
+        bpe,
+        cache,
+        ids,
+        phase="text",
+        max_new_tokens=max_new_tokens,
+        stop_token_id=eot,
+        stop_reason_name="eot",
+        forbidden_ids=txt_forbid,
+        exclude_penalty_ids=excl_pen,
+        temperature=temperature,
+        top_k=top_k,
+        top_p=top_p,
+        typical_p=typical_p,
+        repeat_penalty=repeat_penalty,
+        repeat_window=repeat_window,
+        gen=gen,
+        amp_ctx=amp_ctx,
+        ctx=ctx,
+        bl=bl,
+        stop_sequences=stop_sequences,
+        u_cache=u_cache,
+        cfg=cfg,
+        has_soh=has_soh,
+        soh_id=soh,
+        stop_event=stop_event,
+        repeat_on_gen_only=False,
+        prepend_sep_nl=needs_sep_nl,
+    )
+
+    gen_ids = txt_res["ids"]
+    gen_text = txt_res["text"]
+    full_text = clean_prompt + gen_text
+    wire_final = wire_prompt + gen_text.lstrip("\n") if needs_sep_nl else wire_prompt + gen_text
+    yield {
+        "type": "done",
+        "mode": "raw",
+        "stopped_reason": txt_res["stopped_reason"],
+        "stopped_etx": False,
+        "thought": thought_text,
+        "thought_stopped_reason": thought_reason,
+        "text": gen_text,
+        "full_text": full_text,
+        "wire_prompt": wire_final,
+        "stats": {
+            "n_tokens": len(gen_ids),
+            "n_thought_tokens": len(thought_ids),
+            "prompt_tokens": prompt_tok_count,
+            "total_tokens": len(ids),
+            "context_size": ctx,
+            "mean_bpb": round(txt_res["tot_nats"] / max(1, txt_res["tot_bytes"]) / LN2, 4) if gen_ids else 0.0,
+            "mean_entropy_bits": round(float(np.mean(txt_res["ent_list"])), 3) if txt_res["ent_list"] else 0.0,
+            "mean_surprisal_bits": round(float(np.mean(txt_res["surp_list"])), 3) if txt_res["surp_list"] else 0.0,
+        },
+    }
+
+
+@torch.no_grad()
+def stream_chat_complete(
+    model: Transformer,
+    bpe: BPE,
+    messages: list[dict | tuple[str, str]],
+    *,
+    thinking: bool = False,
+    max_new_tokens: int = 200,
+    max_thought_tokens: int = 128,
+    temperature: float = 0.72,
+    top_p: float = 0.90,
+    top_k: int = 50,
+    typical_p: float | None = None,
+    repeat_penalty: float = 1.08,
+    repeat_window: int = 48,
+    assistant_role: str = "assistant",
+    keep_thoughts: bool = True,
+    seed: int | None = None,
+    stop_event: threading.Event | None = None,
+) -> Iterator[dict]:
+    """Stream one ChatML (``<|STX|>role\\n...<|ETX|>``) turn with optional single-cache ``thought`` CoT."""
+    model.eval()
+    device = next(model.parameters()).device
+    ctx = int(model.context_size.item())
+    bl = bpe.token_byte_lengths()
+    tids = get_chatml_token_ids(bpe)
+    etx_id = tids["etx"]
+    forbidden = [tids["nul"], tids["soh"], tids["stx"], tids["eot"]]
+
+    norm_msgs = _normalize_chat_messages(messages, keep_thoughts=keep_thoughts)
+    if not norm_msgs:
+        raise ValueError("Provide at least one chat message.")
+
+    role_clean = (assistant_role or "assistant").strip() or "assistant"
+    first_role = "thought" if thinking else role_clean
+    reserve = min(
+        (max_thought_tokens + max_new_tokens) if thinking else max_new_tokens,
+        max(16, int(ctx * 0.75)),
+    )
+    prompt_budget = max(16, ctx - reserve)
+
+    ids = encode_chatml_messages(
+        bpe,
+        norm_msgs,
+        add_generation_prompt=True,
+        assistant_role=first_role,
+        max_tokens=prompt_budget,
+    )
+    prompt_tok_count = len(ids)
+    wire_prompt = format_chatml(norm_msgs, add_generation_prompt=True, assistant_role=first_role)
+
+    gen = torch.Generator(device="cpu")
+    used_seed = int(seed) if seed is not None else int(torch.randint(0, 2**31 - 1, (1,)).item())
+    gen.manual_seed(used_seed)
+    amp_ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16) if device.type == "cuda" else nullcontext()
+    cache = model.make_kv_cache(1, max_seq_len=ctx, device=device)
+
+    yield {
+        "type": "start",
+        "mode": "chat",
+        "thinking": bool(thinking),
+        "seed": used_seed,
+        "prompt_tokens": prompt_tok_count,
+        "context_size": ctx,
+        "assistant_role": role_clean,
+        "wire_prompt": wire_prompt,
+    }
+
+    thought_text = ""
+    thought_ids: list[int] = []
+    thought_reason: str | None = None
+
+    if thinking:
+        yield {"type": "phase", "phase": "thought"}
+        th_res = yield from _stream_phase(
+            model,
+            bpe,
+            cache,
+            ids,
+            phase="thought",
+            max_new_tokens=max_thought_tokens,
+            stop_token_id=etx_id,
+            stop_reason_name="etx",
+            forbidden_ids=forbidden,
+            exclude_penalty_ids={etx_id},
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            typical_p=typical_p,
+            repeat_penalty=repeat_penalty,
+            repeat_window=repeat_window,
+            gen=gen,
+            amp_ctx=amp_ctx,
+            ctx=ctx,
+            bl=bl,
+            stop_event=stop_event,
+            repeat_on_gen_only=True,
+        )
+        thought_ids = th_res["ids"]
+        thought_text = th_res["text"].strip()
+        thought_reason = th_res["stopped_reason"]
+        yield {
+            "type": "phase_done",
+            "phase": "thought",
+            "text": thought_text,
+            "n_tokens": len(thought_ids),
+            "stopped_reason": thought_reason,
+        }
+
+        if thought_reason == "stopped":
+            yield {
+                "type": "done",
+                "mode": "chat",
+                "stopped_reason": "stopped",
+                "stopped_etx": False,
+                "thought": thought_text,
+                "thought_stopped_reason": thought_reason,
+                "text": "",
+                "raw_text": "",
+                "wire_prompt": wire_prompt + th_res["text"],
+                "stats": {
+                    "n_tokens": 0,
+                    "n_thought_tokens": len(thought_ids),
+                    "prompt_tokens": prompt_tok_count,
+                    "total_tokens": len(ids),
+                    "context_size": ctx,
+                    "mean_bpb": 0.0,
+                    "mean_entropy_bits": round(float(np.mean(th_res["ent_list"])), 3) if th_res["ent_list"] else 0.0,
+                    "mean_surprisal_bits": round(float(np.mean(th_res["surp_list"])), 3) if th_res["surp_list"] else 0.0,
+                },
+            }
+            return
+
+        # Bridge thought -> assistant turn on the exact same KV+Canon cache (zero re-prefill!)
+        bridge_str = f"{ETX_TOKEN}\n{STX_TOKEN}{role_clean}\n"
+        ids.extend([etx_id] + bpe.encode_text(f"\n{STX_TOKEN}{role_clean}\n"))
+        wire_prompt += th_res["text"] + bridge_str
+
+    yield {"type": "phase", "phase": "text"}
+    rep_res = yield from _stream_phase(
+        model,
+        bpe,
+        cache,
+        ids,
+        phase="text",
+        max_new_tokens=max_new_tokens,
+        stop_token_id=etx_id,
+        stop_reason_name="etx",
+        forbidden_ids=forbidden,
+        exclude_penalty_ids={etx_id},
+        temperature=temperature,
+        top_k=top_k,
+        top_p=top_p,
+        typical_p=typical_p,
+        repeat_penalty=repeat_penalty,
+        repeat_window=repeat_window,
+        gen=gen,
+        amp_ctx=amp_ctx,
+        ctx=ctx,
+        bl=bl,
+        stop_event=stop_event,
+        repeat_on_gen_only=True,
+    )
+
+    rep_ids = rep_res["ids"]
+    raw_reply = rep_res["text"]
+    reply_text = raw_reply.strip()
+    stopped_etx = rep_res["stopped_reason"] == "etx"
+    wire_final = wire_prompt + raw_reply + (ETX_TOKEN if stopped_etx else "")
+
+    yield {
+        "type": "done",
+        "mode": "chat",
+        "stopped_reason": rep_res["stopped_reason"],
+        "stopped_etx": stopped_etx,
+        "thought": thought_text,
+        "thought_stopped_reason": thought_reason,
+        "text": reply_text,
+        "raw_text": raw_reply,
+        "wire_prompt": wire_final,
+        "stats": {
+            "n_tokens": len(rep_ids),
+            "n_thought_tokens": len(thought_ids),
+            "prompt_tokens": prompt_tok_count,
+            "total_tokens": len(ids),
+            "context_size": ctx,
+            "mean_bpb": round(rep_res["tot_nats"] / max(1, rep_res["tot_bytes"]) / LN2, 4) if rep_ids else 0.0,
+            "mean_entropy_bits": round(float(np.mean(rep_res["ent_list"])), 3) if rep_res["ent_list"] else 0.0,
+            "mean_surprisal_bits": round(float(np.mean(rep_res["surp_list"])), 3) if rep_res["surp_list"] else 0.0,
         },
     }
 
@@ -937,6 +1646,8 @@ def probes_catalog() -> dict:
         "vibe_prompts": [{"idx": i, "tag": tag, "prompt": pr} for i, (tag, pr) in enumerate(VIBE_PROMPTS)],
         "prompt_presets": PROMPT_PRESETS,
         "dla_presets": DLA_PRESETS,
+        "chat_system_presets": CHAT_SYSTEM_PRESETS,
+        "chat_starters": CHAT_STARTERS,
         "references": load_reference_scores(),
     }
 
