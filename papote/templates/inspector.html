@@ -6,7 +6,7 @@
   <title>Papote // Model Inspector</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='inspector.css') }}" />
 </head>
-<body>
+<body class="is-chat-tab">
   <header class="topbar" id="topbar">
     <div class="brand">
       <span id="brand-dot" class="brand-dot state-empty" title="Runtime state"></span>
@@ -55,7 +55,7 @@
   </header>
 
   <nav class="tabbar" role="tablist">
-    <button class="tab active" data-tab="complete"><span class="tab-k">1</span>Complete &amp; Chat</button>
+    <button class="tab active" data-tab="complete"><span class="tab-k">1</span>Chat</button>
     <button class="tab" data-tab="gen"><span class="tab-k">2</span>Token X-Ray</button>
     <button class="tab" data-tab="attn"><span class="tab-k">3</span>Attention, Gates &amp; Logit Lens</button>
     <button class="tab" data-tab="dla"><span class="tab-k">4</span>Direct Logit Attribution</button>
@@ -80,128 +80,178 @@
     </div>
 
     <!-- =================================================================== -->
-    <!-- TAB 1: COMPLETE & CHAT (MAIN INTERFACE)                             -->
+    <!-- TAB 1: CHAT & COMPLETION (MAIN INTERFACE)                           -->
     <!-- =================================================================== -->
     <section id="tab-complete" class="tab-panel active">
-      <div class="play-grid">
-        <section class="panel play-stage">
-          <div class="play-toolbar">
-            <div class="play-toolbar-left">
-              <div class="seg-group" id="play-mode-group" role="tablist" aria-label="Completion mode">
-                <button class="seg active" data-pmode="raw" type="button">Raw Completion</button>
-                <button class="seg" data-pmode="chat" type="button">Chat</button>
-              </div>
-              <button id="btn-play-think" class="think-toggle" type="button" aria-pressed="false" title="Toggle <|STX|>thought reasoning before responding">
-                <span class="think-spark" aria-hidden="true">✦</span>
-                <span>Thinking</span>
-                <span id="play-think-state" class="think-pill">OFF</span>
-              </button>
-              <span id="play-cap-hint" class="pill pill-muted hidden"></span>
-            </div>
+      <div class="chat-app">
+        <!-- Minimal subtle utility bar -->
+        <div class="chat-subbar">
+          <div class="chat-subbar-left">
+            <button id="btn-chat-new" class="chat-ghost-btn" type="button" title="Start a fresh conversation">
+              <span aria-hidden="true">＋</span><span>New chat</span>
+            </button>
+            <span id="play-cap-hint" class="chat-cap-tag hidden"></span>
+          </div>
+          <div class="chat-subbar-right">
+            <span id="play-ctx-pill" class="chat-ctx-tag" title="Context tokens used"></span>
+            <button id="btn-play-wire" class="chat-ghost-btn" type="button" title="Inspect raw wire prompt (<|SOH|> / <|STX|>...<|ETX|>)">Wire</button>
+            <button id="btn-play-to-xray" class="chat-ghost-btn" type="button" title="Open in Token X-Ray">X-Ray</button>
+            <button id="btn-play-to-attn" class="chat-ghost-btn" type="button" title="Trace attention &amp; logit lens">Attention</button>
+            <button id="btn-open-play-settings" class="chat-ghost-btn" type="button" title="Sampler &amp; generation settings">
+              <span aria-hidden="true">⚙</span><span id="play-summary-pills" class="chat-settings-lbl">Settings</span>
+            </button>
+          </div>
+        </div>
 
-            <div class="play-toolbar-actions">
-              <span id="play-ctx-pill" class="pill pill-muted" title="Tokens used / model context window">0 ctx</span>
-              <button id="btn-play-wire" class="btn btn-sm btn-ghost" type="button" title="Toggle exact wire prompt (<|SOH|> / <|STX|>...<|ETX|>)">Wire</button>
-              <button id="btn-play-to-xray" class="btn btn-sm btn-secondary" type="button" title="Inspect prompt &amp; continuation in Token X-Ray">X-Ray →</button>
-              <button id="btn-play-to-attn" class="btn btn-sm btn-secondary" type="button" title="Trace prompt in Attention, Gates &amp; Logit Lens">Attention →</button>
+        <!-- Optional Wire Preview Drawer -->
+        <div id="play-wire-box" class="chat-wire-wrap hidden">
+          <div class="chat-col">
+            <div class="wire-box">
+              <div class="wire-box-head">
+                <span class="mono-sm muted">Exact Wire Prompt</span>
+                <div class="btn-row-inline">
+                  <button id="btn-copy-wire" class="btn btn-sm btn-ghost" type="button">Copy</button>
+                  <button id="btn-close-wire" class="btn btn-sm btn-ghost" type="button" aria-label="Close wire preview">✕</button>
+                </div>
+              </div>
+              <pre id="play-wire-pre" class="wire-pre"></pre>
+            </div>
+          </div>
+        </div>
+
+        <!-- SUB-VIEW A: REGULAR CHAT INTERFACE (DEFAULT) -->
+        <div id="play-chat-view" class="chat-mode-view active">
+          <div id="play-chat-scroll" class="chat-scroll">
+            <div class="chat-col">
+              <div id="play-chat-thread" class="chat-thread" aria-live="polite"></div>
             </div>
           </div>
 
-          <div id="play-wire-box" class="wire-box hidden">
-            <div class="wire-box-head">
-              <span class="mono-sm muted">Exact Wire Prompt</span>
-              <div class="btn-row-inline">
-                <button id="btn-copy-wire" class="btn btn-sm btn-ghost" type="button">Copy</button>
-                <button id="btn-close-wire" class="btn btn-sm btn-ghost" type="button" aria-label="Close wire preview">✕</button>
+          <div class="chat-dock">
+            <div class="chat-col">
+              <!-- Popover System / Scene Prompt (toggled via System pill) -->
+              <div id="play-sys-panel" class="sys-popover hidden">
+                <div class="sys-popover-head">
+                  <span class="sys-label">System / Scene prompt</span>
+                  <button id="btn-close-sys" class="chat-icon-xs" type="button" aria-label="Close system prompt">✕</button>
+                </div>
+                <div id="play-sys-presets" class="chip-row"></div>
+                <textarea id="play-sys-input" rows="2" placeholder="Optional scene, setting, or persona instructions..."></textarea>
               </div>
+
+              <!-- Floating Rounded Composer Card (ChatGPT / Claude style) -->
+              <div class="composer-card">
+                <textarea id="play-chat-input" class="composer-input" rows="1" placeholder="Message Papote…"></textarea>
+                <div class="composer-bar">
+                  <div class="composer-tools">
+                    <div class="mode-pill-group" id="play-mode-group" role="tablist" aria-label="Mode">
+                      <button class="mode-pill active" data-pmode="chat" type="button">Chat</button>
+                      <button class="mode-pill" data-pmode="raw" type="button">Raw</button>
+                    </div>
+                    <button id="btn-play-think" class="composer-pill think-pill-btn" type="button" aria-pressed="false" title="Toggle <|STX|>thought reasoning">
+                      <span class="think-spark" aria-hidden="true">✦</span>
+                      <span>Think</span>
+                    </button>
+                    <button id="btn-toggle-sys" class="composer-pill" type="button" title="Edit system / scene prompt">
+                      <span>System</span>
+                      <span id="sys-active-dot" class="sys-dot hidden" aria-hidden="true"></span>
+                    </button>
+                    <button id="btn-chat-regen" class="composer-pill hidden" type="button" title="Regenerate last reply">↻ Regen</button>
+                  </div>
+
+                  <div class="composer-submit">
+                    <button id="btn-chat-stop" class="send-circle stop hidden" type="button" title="Stop generating" aria-label="Stop">■</button>
+                    <button id="btn-chat-send" class="send-circle" type="button" title="Send message (Enter)" aria-label="Send">↑</button>
+                  </div>
+                </div>
+              </div>
+
+              <div id="play-chat-meta" class="composer-footnote">Enter to send · Shift+Enter for new line</div>
             </div>
-            <pre id="play-wire-pre" class="wire-pre"></pre>
           </div>
+        </div>
 
-          <!-- SUB-VIEW A: RAW COMPLETION -->
-          <div id="play-raw-view" class="play-subview active">
-            <div id="play-raw-presets" class="chip-row"></div>
+        <!-- SUB-VIEW B: RAW COMPLETION CANVAS (SAME CLEAN CENTERED STYLE) -->
+        <div id="play-raw-view" class="chat-mode-view">
+          <div class="raw-scroll">
+            <div class="raw-col">
+              <div id="play-raw-presets" class="chip-row raw-presets-row"></div>
 
-            <div id="play-raw-thought-wrap" class="thought-card hidden">
-              <details id="play-raw-thought-details" class="thought-details" open>
-                <summary class="thought-summary">
-                  <span class="thought-title">
+              <div id="play-raw-thought-wrap" class="thought-disclosure-wrap hidden">
+                <details id="play-raw-thought-details" class="thought-disclosure" open>
+                  <summary class="thought-disclosure-sum">
                     <span class="think-spark" aria-hidden="true">✦</span>
                     <span id="play-raw-thought-lbl">Thought</span>
-                  </span>
-                  <span id="play-raw-thought-meta" class="mono-sm muted">—</span>
-                </summary>
-                <div id="play-raw-thought-body" class="thought-body"></div>
-              </details>
-            </div>
+                    <span id="play-raw-thought-meta" class="thought-meta-muted">—</span>
+                    <span class="thought-chev" aria-hidden="true">▾</span>
+                  </summary>
+                  <div id="play-raw-thought-body" class="thought-disclosure-body"></div>
+                </details>
+              </div>
 
-            <textarea id="play-raw-editor" class="play-editor" rows="13" placeholder="Entrez un début de texte en français... (Ctrl+Enter pour compléter)">Elle posa sa tasse sur la table sans le regarder.
+              <textarea id="play-raw-editor" class="raw-canvas" placeholder="Start writing in French… press Ctrl+Enter to complete">Elle posa sa tasse sur la table sans le regarder.
 - Tu savais depuis le début, n'est-ce pas ?</textarea>
-
-            <div class="play-raw-footer">
-              <div class="btn-row-inline">
-                <button id="btn-raw-complete" class="btn btn-primary" type="button">Complete</button>
-                <button id="btn-raw-stop" class="btn btn-danger" type="button" disabled>Stop</button>
-                <button id="btn-raw-regen" class="btn btn-secondary" type="button" disabled title="Rewind last completion and generate again">Regenerate</button>
-                <button id="btn-raw-undo" class="btn btn-secondary" type="button" disabled title="Undo last appended completion">Undo</button>
-                <button id="btn-raw-copy" class="btn btn-ghost" type="button">Copy</button>
-                <button id="btn-raw-clear" class="btn btn-ghost" type="button">Clear</button>
-              </div>
-              <div id="play-raw-meta" class="play-meta-strip">Ctrl+Enter to complete</div>
             </div>
           </div>
 
-          <!-- SUB-VIEW B: CHAT MODE -->
-          <div id="play-chat-view" class="play-subview">
-            <details id="play-sys-details" class="sys-details">
-              <summary class="sys-summary">
-                <span class="sys-label">System / Scene</span>
-                <span id="play-sys-preview" class="sys-preview muted">Empty (free conversation)</span>
-              </summary>
-              <div class="sys-body">
-                <div id="play-sys-presets" class="chip-row"></div>
-                <textarea id="play-sys-input" rows="2" placeholder="Scene, setting, or persona instructions (optional)..."></textarea>
-              </div>
-            </details>
+          <div class="chat-dock">
+            <div class="raw-col">
+              <div class="composer-card raw-dock-card">
+                <div class="composer-bar">
+                  <div class="composer-tools">
+                    <div class="mode-pill-group" id="play-mode-group-raw" role="tablist" aria-label="Mode">
+                      <button class="mode-pill" data-pmode="chat" type="button">Chat</button>
+                      <button class="mode-pill active" data-pmode="raw" type="button">Raw</button>
+                    </div>
+                    <button id="btn-play-think-raw" class="composer-pill think-pill-btn" type="button" aria-pressed="false" title="Toggle <|STX|>thought reasoning before completing">
+                      <span class="think-spark" aria-hidden="true">✦</span>
+                      <span>Think</span>
+                    </button>
+                    <button id="btn-raw-undo" class="composer-pill" type="button" disabled title="Undo last appended completion">Undo</button>
+                    <button id="btn-raw-regen" class="composer-pill" type="button" disabled title="Rewind &amp; regenerate last completion">↻ Regen</button>
+                    <button id="btn-raw-copy" class="composer-pill" type="button">Copy</button>
+                    <button id="btn-raw-clear" class="composer-pill" type="button">Clear</button>
+                  </div>
 
-            <div id="play-chat-thread" class="chat-thread" aria-live="polite"></div>
-
-            <div class="chat-composer">
-              <textarea id="play-chat-input" rows="2" placeholder="Écrivez un message... (Enter pour envoyer · Shift+Enter nouvelle ligne)"></textarea>
-              <div class="chat-composer-bar">
-                <div class="btn-row-inline">
-                  <button id="btn-chat-new" class="btn btn-sm btn-ghost" type="button">New Chat</button>
-                  <button id="btn-chat-regen" class="btn btn-sm btn-secondary" type="button" disabled>Regenerate</button>
-                  <span id="play-chat-meta" class="mono-sm muted"></span>
-                </div>
-                <div class="btn-row-inline">
-                  <button id="btn-chat-stop" class="btn btn-danger hidden" type="button">Stop</button>
-                  <button id="btn-chat-send" class="btn btn-primary" type="button">Send ↵</button>
+                  <div class="composer-submit">
+                    <button id="btn-raw-stop" class="send-pill stop hidden" type="button">■ Stop</button>
+                    <button id="btn-raw-complete" class="send-pill" type="button">Complete ↑</button>
+                  </div>
                 </div>
               </div>
+              <div id="play-raw-meta" class="composer-footnote">Ctrl+Enter to complete</div>
             </div>
           </div>
-        </section>
+        </div>
+      </div>
 
-        <aside class="panel play-rail">
-          <details id="play-settings-details" class="sampler-details" open>
-            <summary class="sampler-summary">
-              <span>Generation Settings</span>
-              <span id="play-summary-pills" class="sampler-summary-pills">T=0.75 · p=0.90 · 200t</span>
-            </summary>
+      <!-- Slide-over Generation Settings Drawer (hidden by default so chat stays uncluttered!) -->
+      <div id="play-settings-backdrop" class="wm-backdrop" aria-hidden="true"></div>
+      <aside id="play-settings-drawer" class="wm-drawer play-settings-drawer" role="dialog" aria-modal="true" aria-labelledby="ps-title" aria-hidden="true">
+        <div class="wm-header">
+          <div class="wm-title-group">
+            <h2 id="ps-title">Generation Settings</h2>
+          </div>
+          <button id="btn-close-play-settings" class="btn btn-sm btn-ghost" type="button" aria-label="Close generation settings">✕</button>
+        </div>
 
-            <div class="panel-head rail-head-desktop">
-              <h2>Sampler &amp; Controls</h2>
-              <span class="hint">Live</span>
+        <div class="wm-body">
+          <section class="wm-section">
+            <div class="wm-sec-head">
+              <h3>Sampler Presets</h3>
             </div>
-
-            <div id="play-sampler-presets" class="chip-row">
+            <div id="play-sampler-presets" class="chip-row" style="margin-bottom:0">
               <button class="chip active" data-spreset="balanced" type="button">Balanced</button>
               <button class="chip" data-spreset="creative" type="button">Creative</button>
               <button class="chip" data-spreset="focused" type="button">Focused</button>
               <button class="chip" data-spreset="greedy" type="button">Greedy</button>
             </div>
+          </section>
 
+          <section class="wm-section">
+            <div class="wm-sec-head">
+              <h3>Sampling Parameters</h3>
+            </div>
             <div class="slider-group">
               <label><span>Temperature <small>(0 = greedy)</small></span><strong id="pl-val-temp">0.75</strong></label>
               <input id="pl-temp" type="range" min="0" max="2.0" step="0.02" value="0.75" />
@@ -221,56 +271,65 @@
               <label><span>Max New Tokens</span><strong id="pl-val-maxtok">200</strong></label>
               <input id="pl-maxtok" type="range" min="16" max="1024" step="8" value="200" />
             </div>
+          </section>
 
-            <div id="pl-think-opts" class="rail-section">
-              <div class="rail-sec-title"><span class="think-spark" aria-hidden="true">✦</span> Thinking Budget</div>
-              <div class="slider-group">
-                <label><span>Max Thought Tokens</span><strong id="pl-val-maxthink">128</strong></label>
-                <input id="pl-maxthink" type="range" min="16" max="512" step="8" value="128" />
-              </div>
-              <div class="inline-opts">
-                <label class="check-row" id="pl-keep-thoughts-row"><input id="pl-keep-thoughts" type="checkbox" checked /> Keep thoughts in chat context</label>
-                <label class="check-row"><input id="pl-autocollapse-thought" type="checkbox" /> Collapse thought after reply starts</label>
-              </div>
+          <section id="pl-think-opts" class="wm-section">
+            <div class="wm-sec-head">
+              <h3><span class="think-spark" aria-hidden="true">✦</span> Thinking Options</h3>
             </div>
+            <div class="slider-group">
+              <label><span>Max Thought Tokens</span><strong id="pl-val-maxthink">128</strong></label>
+              <input id="pl-maxthink" type="range" min="16" max="512" step="8" value="128" />
+            </div>
+            <div class="inline-opts" style="margin-bottom:0">
+              <label class="check-row" id="pl-keep-thoughts-row"><input id="pl-keep-thoughts" type="checkbox" checked /> Keep thoughts in chat context</label>
+              <label class="check-row"><input id="pl-autocollapse-thought" type="checkbox" checked /> Auto-collapse thought when reply starts</label>
+            </div>
+          </section>
 
-            <div id="pl-raw-opts" class="rail-section">
-              <div class="rail-sec-title">Raw Completion Options</div>
-              <div class="slider-group">
-                <label><span>Prompt CFG <small>(1.0 = off)</small></span><strong id="pl-val-cfg">1.0</strong></label>
-                <input id="pl-cfg" type="range" min="1.0" max="5.0" step="0.1" value="1.0" />
-              </div>
-              <div class="inline-opts">
-                <label class="field-sm">
-                  <span>Stop seqs</span>
-                  <input id="pl-stops" type="text" placeholder="e.g. \n\n, ---" title="Comma-separated stop strings (\n supported)" />
-                </label>
-                <label class="check-row"><input id="pl-soh" type="checkbox" checked /> Prepend <code>&lt;|SOH|&gt;</code></label>
-              </div>
+          <section id="pl-raw-opts" class="wm-section hidden">
+            <div class="wm-sec-head">
+              <h3>Raw Completion Options</h3>
             </div>
+            <div class="slider-group">
+              <label><span>Prompt CFG <small>(1.0 = off)</small></span><strong id="pl-val-cfg">1.0</strong></label>
+              <input id="pl-cfg" type="range" min="1.0" max="5.0" step="0.1" value="1.0" />
+            </div>
+            <div class="inline-opts" style="margin-bottom:0">
+              <label class="field-sm">
+                <span>Stop seqs</span>
+                <input id="pl-stops" type="text" placeholder="e.g. \n\n, ---" title="Comma-separated stop strings (\n supported)" />
+              </label>
+              <label class="check-row"><input id="pl-soh" type="checkbox" checked /> Prepend <code>&lt;|SOH|&gt;</code></label>
+            </div>
+          </section>
 
-            <div id="pl-chat-opts" class="rail-section hidden">
-              <div class="rail-sec-title">ChatML Options</div>
-              <div class="inline-opts">
-                <label class="field-sm">
-                  <span>Assistant role</span>
-                  <input id="pl-asst-role" type="text" value="assistant" />
-                </label>
-              </div>
+          <section id="pl-chat-opts" class="wm-section">
+            <div class="wm-sec-head">
+              <h3>ChatML Options</h3>
             </div>
+            <div class="inline-opts" style="margin-bottom:0">
+              <label class="field-sm">
+                <span>Assistant role</span>
+                <input id="pl-asst-role" type="text" value="assistant" />
+              </label>
+            </div>
+          </section>
 
-            <div class="rail-section">
-              <div class="inline-opts">
-                <label class="field-sm">
-                  <span>Seed</span>
-                  <input id="pl-seed" type="number" placeholder="random" />
-                </label>
-                <label class="check-row"><input id="pl-save" type="checkbox" /> Save output to <code>generated/</code></label>
-              </div>
+          <section class="wm-section">
+            <div class="wm-sec-head">
+              <h3>Reproducibility &amp; Saving</h3>
             </div>
-          </details>
-        </aside>
-      </div>
+            <div class="inline-opts" style="margin-bottom:0">
+              <label class="field-sm">
+                <span>Seed</span>
+                <input id="pl-seed" type="number" placeholder="random" />
+              </label>
+              <label class="check-row"><input id="pl-save" type="checkbox" /> Save output to <code>generated/</code></label>
+            </div>
+          </section>
+        </div>
+      </aside>
     </section>
 
     <!-- =================================================================== -->

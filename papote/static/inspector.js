@@ -33,8 +33,8 @@ const APP = {
   pendingDeleteName: null,
   renamingName: null,
   pendingAssetKey: null,
-  // Main Complete & Chat interface state
-  playMode: "raw",
+  // Main Chat & Raw Completion interface state
+  playMode: "chat",
   playThinking: false,
   playModeUserSet: false,
   playThinkUserSet: false,
@@ -146,7 +146,9 @@ function initTheme() {
 
 function switchTab(tabName) {
   closeTokenSheet();
+  closePlaySettingsDrawer();
   setTopbarDrawer(false);
+  document.body.classList.toggle("is-chat-tab", tabName === "complete");
   document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
   document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tabName}`));
   const activeTab = document.querySelector(`.tab[data-tab="${tabName}"]`);
@@ -920,7 +922,7 @@ async function loadCheckpointUI() {
 }
 
 // =========================================================================
-// TAB 1: COMPLETE & CHAT (MAIN INTERFACE)
+// TAB 1: REGULAR CHAT & RAW COMPLETION INTERFACE
 // =========================================================================
 
 const PLAY_SAMPLER_PRESETS = {
@@ -930,14 +932,26 @@ const PLAY_SAMPLER_PRESETS = {
   greedy:   { temp: 0.00, topp: 1.00, topk: 0,  rep: 1.00 },
 };
 
+function openPlaySettingsDrawer() {
+  closeWeightsDrawer();
+  closeTokenSheet();
+  setTopbarDrawer(false);
+  $("play-settings-backdrop")?.classList.add("open");
+  $("play-settings-drawer")?.classList.add("open");
+  $("play-settings-drawer")?.setAttribute("aria-hidden", "false");
+}
+
+function closePlaySettingsDrawer() {
+  $("play-settings-backdrop")?.classList.remove("open");
+  $("play-settings-drawer")?.classList.remove("open");
+  $("play-settings-drawer")?.setAttribute("aria-hidden", "true");
+}
+
 function updatePlaySamplerSummary() {
   const el = $("play-summary-pills");
   if (!el) return;
   const t = parseFloat($("pl-temp").value).toFixed(2);
-  const p = parseFloat($("pl-topp").value).toFixed(2);
-  const m = $("pl-maxtok").value;
-  const th = APP.playThinking ? ` · ✦${$("pl-maxthink").value}t` : "";
-  el.textContent = `T=${t} · p=${p} · ${m}t${th}`;
+  el.textContent = `T=${t}`;
 }
 
 function applyPlaySamplerPreset(name) {
@@ -965,13 +979,13 @@ function updatePlayCtxPill(used = null, maxCtx = null) {
     APP.playLastCtx = { used, max: ctx };
     pill.textContent = `${used} / ${ctx} ctx`;
     const frac = used / Math.max(1, ctx);
-    pill.className = "pill " + (frac >= 0.92 ? "pill-bad" : frac >= 0.78 ? "pill-warn" : "pill-muted");
+    pill.className = "chat-ctx-tag" + (frac >= 0.92 ? " is-bad" : frac >= 0.78 ? " is-warn" : "");
   } else if (ctx) {
-    pill.textContent = `ctx ${ctx}`;
-    pill.className = "pill pill-muted";
+    pill.textContent = `${ctx} ctx`;
+    pill.className = "chat-ctx-tag";
   } else {
-    pill.textContent = "0 ctx";
-    pill.className = "pill pill-muted";
+    pill.textContent = "";
+    pill.className = "chat-ctx-tag";
   }
 }
 
@@ -985,27 +999,28 @@ function updatePlayCapHint() {
   }
   el.classList.remove("hidden");
   if (APP.playMode === "chat" && !m.supports_chat) {
-    el.className = "pill pill-warn";
-    el.textContent = "Base LM (not ChatML-tuned)";
+    el.className = "chat-cap-tag is-warn";
+    el.textContent = "Base LM · switch to Raw for prose";
   } else if (APP.playThinking && !m.supports_think) {
-    el.className = "pill pill-warn";
+    el.className = "chat-cap-tag is-warn";
     el.textContent = "Not Think-tuned";
   } else if (m.supports_think) {
-    el.className = "pill pill-violet";
-    el.textContent = "✦ ChatML + Think";
+    el.className = "chat-cap-tag is-violet";
+    el.textContent = `${m.model_spec} · ✦ Think`;
   } else if (m.supports_chat) {
-    el.className = "pill pill-good";
-    el.textContent = "ChatML ready";
+    el.className = "chat-cap-tag is-good";
+    el.textContent = `${m.model_spec} · ChatML`;
   } else {
-    el.classList.add("hidden");
+    el.className = "chat-cap-tag";
+    el.textContent = m.model_spec || "";
   }
 }
 
 function setPlayMode(mode, fromUser = true) {
-  const m = mode === "chat" ? "chat" : "raw";
+  const m = mode === "raw" ? "raw" : "chat";
   if (fromUser) APP.playModeUserSet = true;
   APP.playMode = m;
-  document.querySelectorAll("#play-mode-group .seg").forEach((b) => {
+  document.querySelectorAll("#play-mode-group .mode-pill, #play-mode-group-raw .mode-pill").forEach((b) => {
     b.classList.toggle("active", b.dataset.pmode === m);
   });
   $("play-raw-view")?.classList.toggle("active", m === "raw");
@@ -1013,6 +1028,7 @@ function setPlayMode(mode, fromUser = true) {
   $("pl-raw-opts")?.classList.toggle("hidden", m !== "raw");
   $("pl-chat-opts")?.classList.toggle("hidden", m !== "chat");
   $("pl-keep-thoughts-row")?.classList.toggle("hidden", m !== "chat");
+  $("btn-chat-new")?.classList.toggle("hidden", m !== "chat");
   updatePlayCapHint();
   refreshWirePreview();
   if (m === "chat") renderChatThread();
@@ -1022,30 +1038,29 @@ function setPlayThinking(enabled, fromUser = true) {
   const on = !!enabled;
   if (fromUser) APP.playThinkUserSet = true;
   APP.playThinking = on;
-  const btn = $("btn-play-think");
-  if (btn) {
-    btn.classList.toggle("active", on);
-    btn.setAttribute("aria-pressed", on ? "true" : "false");
+  for (const id of ["btn-play-think", "btn-play-think-raw"]) {
+    const btn = $(id);
+    if (btn) {
+      btn.classList.toggle("active", on);
+      btn.setAttribute("aria-pressed", on ? "true" : "false");
+    }
   }
-  const st = $("play-think-state");
-  if (st) st.textContent = on ? "ON" : "OFF";
   $("pl-think-opts")?.classList.toggle("is-active", on);
   updatePlaySamplerSummary();
   updatePlayCapHint();
   refreshWirePreview();
+  if (APP.playMode === "chat" && !APP.chatMessages.length) renderChatThread();
 }
 
 function syncPlayCapabilities(m) {
   if (m && m.loaded) {
-    if (!APP.playModeUserSet) {
-      setPlayMode(m.supports_chat ? "chat" : "raw", false);
-    }
     if (!APP.playThinkUserSet) {
       setPlayThinking(!!m.supports_think, false);
     }
     updatePlayCtxPill(APP.playLastCtx?.used ?? null, m.context_size);
   }
   updatePlayCapHint();
+  if (APP.playMode === "chat" && !APP.chatMessages.length) renderChatThread();
 }
 
 function buildChatWireMessages(upToIndex = null) {
@@ -1127,7 +1142,8 @@ function collectPlayPayloadBase() {
 function setPlayBusy(busy) {
   APP.playGenerating = busy;
   $("btn-raw-complete").disabled = busy;
-  $("btn-raw-stop").disabled = !busy;
+  $("btn-raw-complete").classList.toggle("hidden", busy);
+  $("btn-raw-stop").classList.toggle("hidden", !busy);
   $("btn-raw-regen").disabled = busy || APP.rawLastPrefix === null;
   $("btn-raw-undo").disabled = busy || APP.rawLastPrefix === null;
   $("play-raw-editor")?.classList.toggle("is-streaming", busy && APP.playMode === "raw");
@@ -1135,8 +1151,8 @@ function setPlayBusy(busy) {
   $("btn-chat-send").disabled = busy;
   $("btn-chat-send").classList.toggle("hidden", busy);
   $("btn-chat-stop").classList.toggle("hidden", !busy);
-  const canRegenChat = !busy && APP.chatMessages.some((m) => m.role === "user");
-  $("btn-chat-regen").disabled = !canRegenChat;
+  const hasUser = APP.chatMessages.some((m) => m.role === "user");
+  $("btn-chat-regen")?.classList.toggle("hidden", !hasUser || busy);
 }
 
 async function stopPlayComplete() {
@@ -1202,8 +1218,8 @@ async function runRawComplete({ useLastPrefix = false } = {}) {
     thWrap.classList.remove("hidden");
     thDetails.open = true;
     thDetails.classList.add("streaming-thought");
-    thLbl.textContent = "Thinking...";
-    thMeta.textContent = "0 tok";
+    thLbl.textContent = "Thinking…";
+    thMeta.textContent = "";
     thBody.textContent = "";
     thBody.classList.add("is-streaming");
   } else {
@@ -1213,7 +1229,7 @@ async function runRawComplete({ useLastPrefix = false } = {}) {
   }
 
   const metaEl = $("play-raw-meta");
-  metaEl.textContent = APP.playThinking ? "Thinking..." : "Streaming...";
+  metaEl.textContent = APP.playThinking ? "Thinking…" : "Completing…";
 
   const payload = {
     mode: "raw",
@@ -1225,6 +1241,7 @@ async function runRawComplete({ useLastPrefix = false } = {}) {
   };
 
   const t0 = performance.now();
+  let thStart = t0;
   let txtCount = 0;
   let thCount = 0;
 
@@ -1237,13 +1254,14 @@ async function runRawComplete({ useLastPrefix = false } = {}) {
       },
       phase: (ev) => {
         if (ev.phase === "thought") {
+          thStart = performance.now();
           thWrap.classList.remove("hidden");
           thDetails.open = true;
           thDetails.classList.add("streaming-thought");
-          thLbl.textContent = "Thinking...";
+          thLbl.textContent = "Thinking…";
           thBody.classList.add("is-streaming");
         } else if (ev.phase === "text") {
-          metaEl.textContent = "Completing...";
+          metaEl.textContent = "Completing…";
         }
       },
       delta: (ev) => {
@@ -1254,25 +1272,25 @@ async function runRawComplete({ useLastPrefix = false } = {}) {
             thBody.textContent = APP.rawLastThought;
           }
           thCount = ev.n_tokens ?? thCount;
-          thMeta.textContent = `${thCount} tok · ${(thCount / dt).toFixed(1)}/s`;
+          thMeta.textContent = `${thCount} tok`;
         } else {
           if (ev.text) {
             editor.value += ev.text;
             editor.scrollTop = editor.scrollHeight;
           }
           txtCount = ev.n_tokens ?? txtCount;
-          metaEl.textContent = `${txtCount} tok · ${((txtCount + thCount) / dt).toFixed(1)}/s`;
+          metaEl.textContent = `${txtCount} tok · ${((txtCount + thCount) / dt).toFixed(1)} tok/s`;
         }
       },
       phase_done: (ev) => {
         if (ev.phase === "thought") {
+          const thSec = ((performance.now() - thStart) / 1000).toFixed(1);
           thDetails.classList.remove("streaming-thought");
           thBody.classList.remove("is-streaming");
           APP.rawLastThought = ev.text || APP.rawLastThought;
           thBody.textContent = APP.rawLastThought || "(empty thought)";
-          thLbl.textContent = "Thought";
-          const tag = ev.stopped_reason === "etx" ? "ETX✓" : ev.stopped_reason || "done";
-          thMeta.textContent = `${ev.n_tokens ?? thCount} tok · ${tag}`;
+          thLbl.textContent = `Thought for ${thSec}s`;
+          thMeta.textContent = `${ev.n_tokens ?? thCount} tok`;
           if ($("pl-autocollapse-thought")?.checked) {
             thDetails.open = false;
           }
@@ -1285,11 +1303,9 @@ async function runRawComplete({ useLastPrefix = false } = {}) {
         const nTh = st.n_thought_tokens ?? thCount;
         const tps = ((nTok + nTh) / dt).toFixed(1);
         const parts = [`+${nTok} tok`];
-        if (nTh > 0) parts.push(`✦${nTh} th`);
-        parts.push(`${tps}/s`);
+        if (nTh > 0) parts.push(`✦${nTh} thought`);
+        parts.push(`${tps} tok/s`);
         if (st.mean_bpb) parts.push(`BPB ${st.mean_bpb.toFixed(3)}`);
-        if (st.mean_entropy_bits) parts.push(`H ${st.mean_entropy_bits.toFixed(2)}b`);
-        parts.push(ev.stopped_reason || "done");
         metaEl.textContent = parts.join(" · ");
         if (ev.full_text != null) editor.value = ev.full_text;
         APP.rawLastWire = ev.wire_prompt || APP.rawLastWire;
@@ -1311,18 +1327,18 @@ async function runRawComplete({ useLastPrefix = false } = {}) {
   }
 }
 
-function updateSysPreview() {
-  const v = ($("play-sys-input")?.value || "").trim();
-  const prev = $("play-sys-preview");
-  if (!prev) return;
-  prev.textContent = v ? (v.length > 72 ? v.slice(0, 72) + "…" : v) : "Empty (free conversation)";
+function updateSysIndicator() {
+  const hasSys = !!($("play-sys-input")?.value || "").trim();
+  $("sys-active-dot")?.classList.toggle("hidden", !hasSys);
+  $("btn-toggle-sys")?.classList.toggle("active", hasSys || !$("play-sys-panel")?.classList.contains("hidden"));
   refreshWirePreview();
 }
 
 function renderChatThread() {
   const thread = $("play-chat-thread");
+  const scroller = $("play-chat-scroll");
   if (!thread) return;
-  const nearBottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 72;
+  const nearBottom = scroller ? scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80 : true;
 
   if (!APP.chatMessages.length) {
     const starters = APP.catalog?.chat_starters || [];
@@ -1335,13 +1351,15 @@ function renderChatThread() {
         </button>`
       )
       .join("");
-    const thinkNote = APP.playThinking
-      ? "<strong>Thinking is ON</strong> — the model will reason privately in <code>&lt;|STX|&gt;thought</code> before replying."
-      : "Toggle <strong>✦ Thinking</strong> in the toolbar to watch internal <code>&lt;|STX|&gt;thought</code> reasoning before each reply.";
+    const m = APP.status?.model;
+    const subLine = m?.loaded
+      ? `${esc(m.ckpt_name)} · ${m.params_total_m}M`
+      : "Load or upload a checkpoint to start chatting.";
     thread.innerHTML = `
       <div class="chat-empty">
-        <div class="chat-empty-title">Papote ChatML Workbench</div>
-        <div class="chat-empty-sub">${thinkNote}</div>
+        <div class="chat-empty-mark" aria-hidden="true">${APP.playThinking ? "✦" : "●"}</div>
+        <div class="chat-empty-title">Papote</div>
+        <div class="chat-empty-sub">${subLine}</div>
         <div class="chat-starters">${chips}</div>
       </div>`;
     thread.querySelectorAll(".starter-btn").forEach((b) => {
@@ -1350,26 +1368,25 @@ function renderChatThread() {
         if (s) sendChatMessage(s.prompt);
       };
     });
-    $("btn-chat-regen").disabled = true;
+    $("btn-chat-regen")?.classList.add("hidden");
     return;
   }
 
-  const roleLabel = ($("pl-asst-role")?.value || "assistant").trim() || "assistant";
+  const roleRaw = ($("pl-asst-role")?.value || "assistant").trim() || "assistant";
+  const asstDisplay = roleRaw === "assistant" ? "Papote" : roleRaw;
+
   thread.innerHTML = APP.chatMessages
     .map((msg, idx) => {
       const isUser = msg.role === "user";
       const isEditing = APP.chatEditingIdx === idx;
-      const roleCls = isUser ? "role-user" : "role-assistant";
-      const lbl = isUser ? "User" : roleLabel;
 
       if (isEditing) {
         const thEdit = !isUser
-          ? `<label class="field"><span>Thought (optional)</span><textarea class="chat-edit-thought" rows="2">${esc(msg.thought || "")}</textarea></label>`
+          ? `<label class="field"><span>Thought</span><textarea class="chat-edit-thought" rows="2">${esc(msg.thought || "")}</textarea></label>`
           : "";
         return `
-          <div class="chat-msg ${roleCls}" data-midx="${idx}">
-            <div class="chat-msg-head"><span class="chat-role-lbl">${esc(lbl)} · Editing</span></div>
-            <div class="chat-edit-area">
+          <div class="chat-turn ${isUser ? "role-user" : "role-assistant"}" data-midx="${idx}">
+            <div class="chat-edit-card">
               ${thEdit}
               <textarea class="chat-edit-content" rows="3">${esc(msg.content || "")}</textarea>
               <div class="btn-row-inline">
@@ -1381,62 +1398,79 @@ function renderChatThread() {
           </div>`;
       }
 
+      if (isUser) {
+        return `
+          <div class="chat-turn role-user" data-midx="${idx}">
+            <div class="user-bubble">${esc(msg.content || "")}</div>
+            <div class="turn-actions">
+              <button class="turn-act-btn btn-msg-edit" data-midx="${idx}" type="button">Edit</button>
+              <button class="turn-act-btn btn-msg-copy" data-midx="${idx}" type="button">Copy</button>
+              <button class="turn-act-btn danger btn-msg-del" data-midx="${idx}" type="button">Delete</button>
+            </div>
+          </div>`;
+      }
+
+      // Assistant turn — clean ChatGPT / Claude prose + quiet collapsible thought
       let thoughtHtml = "";
-      const showThought = !isUser && (msg.thought || msg.streamingPhase === "thought");
+      const showThought = !!(msg.thought || msg.streamingPhase === "thought");
       if (showThought) {
         const isStreamingTh = msg.streaming && msg.streamingPhase === "thought";
-        const isOpen = msg.thoughtOpen !== undefined ? msg.thoughtOpen : true;
-        const thTag = isStreamingTh
-          ? "Thinking..."
-          : msg.thoughtReason === "etx"
-            ? `${msg.thoughtTokens ?? 0} tok · ETX✓`
-            : msg.thoughtTokens != null
-              ? `${msg.thoughtTokens} tok · ${msg.thoughtReason || "done"}`
-              : "thought";
+        const isOpen = msg.thoughtOpen !== undefined ? msg.thoughtOpen : isStreamingTh;
+        const lbl = isStreamingTh
+          ? "Thinking…"
+          : msg.thoughtDurationS != null
+            ? `Thought for ${msg.thoughtDurationS}s`
+            : "Thought";
+        const metaTxt = msg.thoughtTokens ? `${msg.thoughtTokens} tok` : "";
         thoughtHtml = `
-          <details class="thought-details${isStreamingTh ? " streaming-thought" : ""}" data-th-idx="${idx}" ${isOpen ? "open" : ""}>
-            <summary class="thought-summary">
-              <span class="thought-title"><span class="think-spark" aria-hidden="true">✦</span> <span class="th-lbl">${isStreamingTh ? "Thinking..." : "Thought"}</span></span>
-              <span class="mono-sm muted th-meta">${esc(thTag)}</span>
-            </summary>
-            <div class="thought-body${isStreamingTh ? " is-streaming" : ""}">${esc(msg.thought || "")}</div>
-          </details>`;
+          <div class="asst-thought-slot">
+            <details class="thought-disclosure${isStreamingTh ? " streaming-thought" : ""}" data-th-idx="${idx}" ${isOpen ? "open" : ""}>
+              <summary class="thought-disclosure-sum">
+                <span class="think-spark" aria-hidden="true">✦</span>
+                <span class="th-lbl">${esc(lbl)}</span>
+                <span class="thought-meta-muted th-meta">${esc(metaTxt)}</span>
+                <span class="thought-chev" aria-hidden="true">▾</span>
+              </summary>
+              <div class="thought-disclosure-body${isStreamingTh ? " is-streaming" : ""}">${esc(msg.thought || "")}</div>
+            </details>
+          </div>`;
       }
 
       const isStreamingTxt = msg.streaming && msg.streamingPhase === "text";
       const metaBits = [];
-      if (!isUser && msg.stats) {
+      if (msg.stats) {
         if (msg.stats.n_tokens != null) metaBits.push(`${msg.stats.n_tokens} tok`);
-        if (msg.stats.tps) metaBits.push(`${msg.stats.tps}/s`);
-        if (msg.stoppedEtx) metaBits.push("ETX✓");
-        else if (msg.stoppedReason && msg.stoppedReason !== "etx") metaBits.push(msg.stoppedReason);
+        if (msg.stats.tps) metaBits.push(`${msg.stats.tps} tok/s`);
       }
 
-      const acts = !msg.streaming
+      const actionsHtml = !msg.streaming
         ? `
-          <div class="chat-msg-actions">
-            ${!isUser ? `<button class="msg-act-btn btn-msg-regen" data-midx="${idx}" type="button" title="Regenerate this reply">Regen</button>` : ""}
-            <button class="msg-act-btn btn-msg-edit" data-midx="${idx}" type="button" title="Edit message">Edit</button>
-            <button class="msg-act-btn btn-msg-copy" data-midx="${idx}" type="button" title="Copy text">Copy</button>
-            <button class="msg-act-btn btn-msg-trace" data-midx="${idx}" type="button" title="Trace ChatML prompt up to this message in Attention X-Ray">Trace →</button>
-            <button class="msg-act-btn danger btn-msg-del" data-midx="${idx}" type="button" title="Delete message">✕</button>
+          <div class="turn-actions">
+            <button class="turn-act-btn btn-msg-copy" data-midx="${idx}" type="button">Copy</button>
+            <button class="turn-act-btn btn-msg-regen" data-midx="${idx}" type="button">Regenerate</button>
+            <button class="turn-act-btn btn-msg-edit" data-midx="${idx}" type="button">Edit</button>
+            <button class="turn-act-btn btn-msg-trace" data-midx="${idx}" type="button" title="Trace ChatML prompt up to this reply in Attention X-Ray">Trace</button>
+            <button class="turn-act-btn danger btn-msg-del" data-midx="${idx}" type="button">Delete</button>
           </div>`
-        : `<span class="mono-sm muted">${msg.streamingPhase === "thought" ? "reasoning..." : "streaming..."}</span>`;
+        : "";
 
       return `
-        <div class="chat-msg ${roleCls}" data-midx="${idx}">
-          <div class="chat-msg-head">
-            <span class="chat-role-lbl">${esc(lbl)}</span>
-            <span>${esc(metaBits.join(" · "))}</span>
+        <div class="chat-turn role-assistant" data-midx="${idx}">
+          <div class="asst-turn-inner">
+            <div class="asst-header">
+              <span class="asst-avatar" aria-hidden="true">${esc(asstDisplay[0].toUpperCase())}</span>
+              <span class="asst-name">${esc(asstDisplay)}</span>
+              ${metaBits.length ? `<span class="asst-meta">${esc(metaBits.join(" · "))}</span>` : ""}
+            </div>
+            ${thoughtHtml}
+            <div class="asst-content${isStreamingTxt ? " is-streaming" : ""}">${esc(msg.content || "")}</div>
+            ${actionsHtml}
           </div>
-          ${thoughtHtml}
-          <div class="chat-content${isStreamingTxt ? " is-streaming" : ""}">${esc(msg.content || "")}</div>
-          <div class="chat-msg-foot">${acts}</div>
         </div>`;
     })
     .join("");
 
-  // Bind collapse state & per-message actions
+  // Bind collapse state & per-turn actions
   thread.querySelectorAll("details[data-th-idx]").forEach((det) => {
     det.addEventListener("toggle", () => {
       const i = parseInt(det.dataset.thIdx, 10);
@@ -1461,7 +1495,7 @@ function renderChatThread() {
   thread.querySelectorAll(".btn-chat-edit-save").forEach((b) => {
     b.onclick = () => {
       const i = parseInt(b.dataset.midx, 10);
-      const card = thread.querySelector(`.chat-msg[data-midx="${i}"]`);
+      const card = thread.querySelector(`.chat-turn[data-midx="${i}"]`);
       const txt = card?.querySelector(".chat-edit-content")?.value ?? "";
       const thInp = card?.querySelector(".chat-edit-thought");
       if (APP.chatMessages[i]) {
@@ -1476,7 +1510,7 @@ function renderChatThread() {
   thread.querySelectorAll(".btn-chat-edit-resend").forEach((b) => {
     b.onclick = () => {
       const i = parseInt(b.dataset.midx, 10);
-      const card = thread.querySelector(`.chat-msg[data-midx="${i}"]`);
+      const card = thread.querySelector(`.chat-turn[data-midx="${i}"]`);
       const txt = (card?.querySelector(".chat-edit-content")?.value ?? "").trim();
       if (!txt) return toast("Message cannot be empty.", true);
       APP.chatMessages[i].content = txt;
@@ -1520,10 +1554,11 @@ function renderChatThread() {
     };
   });
 
-  if (nearBottom) {
-    thread.scrollTop = thread.scrollHeight;
+  if (scroller && nearBottom) {
+    scroller.scrollTop = scroller.scrollHeight;
   }
-  $("btn-chat-regen").disabled = APP.playGenerating || !APP.chatMessages.some((m) => m.role === "user");
+  const hasUser = APP.chatMessages.some((m) => m.role === "user");
+  $("btn-chat-regen")?.classList.toggle("hidden", !hasUser || APP.playGenerating);
 }
 
 function sendChatMessage(overrideText = null) {
@@ -1535,6 +1570,8 @@ function sendChatMessage(overrideText = null) {
     inp.value = "";
     inp.style.height = "auto";
   }
+  $("play-sys-panel")?.classList.add("hidden");
+  updateSysIndicator();
   APP.chatEditingIdx = null;
   APP.chatMessages.push({ role: "user", content: text });
   renderChatThread();
@@ -1544,7 +1581,6 @@ function sendChatMessage(overrideText = null) {
 
 function regenerateChatAt(idx) {
   if (APP.playGenerating) return;
-  // Truncate from idx onward (keep everything before this assistant reply)
   APP.chatMessages = APP.chatMessages.slice(0, idx);
   if (!APP.chatMessages.length) {
     renderChatThread();
@@ -1578,6 +1614,7 @@ async function runChatTurn() {
     content: "",
     thought: "",
     thoughtTokens: 0,
+    thoughtDurationS: null,
     thoughtReason: null,
     thoughtOpen: true,
     stoppedReason: null,
@@ -1591,10 +1628,10 @@ async function runChatTurn() {
   setPlayBusy(true);
   renderChatThread();
 
-  const thread = $("play-chat-thread");
-  thread.scrollTop = thread.scrollHeight;
+  const scroller = $("play-chat-scroll");
+  if (scroller) scroller.scrollTop = scroller.scrollHeight;
   const metaEl = $("play-chat-meta");
-  metaEl.textContent = APP.playThinking ? "Thinking..." : "Streaming...";
+  metaEl.textContent = APP.playThinking ? "Thinking…" : "Generating…";
 
   const payload = {
     mode: "chat",
@@ -1605,13 +1642,15 @@ async function runChatTurn() {
   };
 
   const t0 = performance.now();
+  let thStart = t0;
   let thCount = 0;
   let txtCount = 0;
 
-  const liveCard = () => thread.querySelector(`.chat-msg[data-midx="${msgIdx}"]`);
+  const thread = $("play-chat-thread");
+  const liveTurn = () => thread.querySelector(`.chat-turn[data-midx="${msgIdx}"]`);
   const scrollIfNearBottom = () => {
-    if (thread.scrollHeight - thread.scrollTop - thread.clientHeight < 96) {
-      thread.scrollTop = thread.scrollHeight;
+    if (scroller && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 110) {
+      scroller.scrollTop = scroller.scrollHeight;
     }
   };
 
@@ -1624,33 +1663,35 @@ async function runChatTurn() {
       },
       phase: (ev) => {
         asstMsg.streamingPhase = ev.phase;
-        if (ev.phase === "text") {
-          metaEl.textContent = "Replying...";
+        if (ev.phase === "thought") {
+          thStart = performance.now();
+        } else if (ev.phase === "text") {
+          metaEl.textContent = "Replying…";
           renderChatThread();
         }
       },
       delta: (ev) => {
         const dt = Math.max(0.05, (performance.now() - t0) / 1000);
-        const card = liveCard();
+        const card = liveTurn();
         if (ev.phase === "thought") {
           if (ev.text) asstMsg.thought += ev.text;
           thCount = ev.n_tokens ?? thCount;
           asstMsg.thoughtTokens = thCount;
           if (card) {
-            const tb = card.querySelector(".thought-body");
+            const tb = card.querySelector(".thought-disclosure-body");
             const tm = card.querySelector(".th-meta");
             if (tb) tb.textContent = asstMsg.thought;
-            if (tm) tm.textContent = `${thCount} tok · ${(thCount / dt).toFixed(1)}/s`;
+            if (tm) tm.textContent = `${thCount} tok`;
           }
-          metaEl.textContent = `✦ ${thCount} tok · ${(thCount / dt).toFixed(1)}/s`;
+          metaEl.textContent = `✦ Thinking · ${thCount} tok · ${(thCount / dt).toFixed(1)} tok/s`;
         } else {
           if (ev.text) asstMsg.content += ev.text;
           txtCount = ev.n_tokens ?? txtCount;
           if (card) {
-            const cb = card.querySelector(".chat-content");
+            const cb = card.querySelector(".asst-content");
             if (cb) cb.textContent = asstMsg.content;
           }
-          metaEl.textContent = `${txtCount} tok · ${((txtCount + thCount) / dt).toFixed(1)}/s`;
+          metaEl.textContent = `${txtCount} tok · ${((txtCount + thCount) / dt).toFixed(1)} tok/s`;
         }
         scrollIfNearBottom();
       },
@@ -1658,6 +1699,7 @@ async function runChatTurn() {
         if (ev.phase === "thought") {
           asstMsg.thought = ev.text ?? asstMsg.thought;
           asstMsg.thoughtTokens = ev.n_tokens ?? thCount;
+          asstMsg.thoughtDurationS = ((performance.now() - thStart) / 1000).toFixed(1);
           asstMsg.thoughtReason = ev.stopped_reason || "done";
           if ($("pl-autocollapse-thought")?.checked) {
             asstMsg.thoughtOpen = false;
@@ -1677,7 +1719,7 @@ async function runChatTurn() {
         asstMsg.stats = { ...st, tps };
         APP.chatLastWire = ev.wire_prompt || APP.chatLastWire;
         if (st.total_tokens != null) updatePlayCtxPill(st.total_tokens, st.context_size);
-        metaEl.textContent = `${nTok} tok${nTh ? ` · ✦${nTh} th` : ""} · ${tps}/s`;
+        metaEl.textContent = "Enter to send · Shift+Enter for new line";
         if (ev.saved_file) {
           toast(`Saved generated/${ev.saved_file}`);
           refreshStatus(true);
@@ -1691,6 +1733,7 @@ async function runChatTurn() {
         APP.chatMessages.pop();
       }
     }
+    metaEl.textContent = "Enter to send · Shift+Enter for new line";
   } finally {
     asstMsg.streaming = false;
     asstMsg.streamingPhase = null;
@@ -1702,13 +1745,32 @@ async function runChatTurn() {
 }
 
 function initPlayInterface() {
-  // Mode & Thinking toggles
-  document.querySelectorAll("#play-mode-group .seg").forEach((b) => {
+  // Mode & Thinking toggles (synced across both Chat composer & Raw dock)
+  document.querySelectorAll("#play-mode-group .mode-pill, #play-mode-group-raw .mode-pill").forEach((b) => {
     b.onclick = () => setPlayMode(b.dataset.pmode, true);
   });
-  $("btn-play-think")?.addEventListener("click", () => {
-    setPlayThinking(!APP.playThinking, true);
+  for (const id of ["btn-play-think", "btn-play-think-raw"]) {
+    $(id)?.addEventListener("click", () => setPlayThinking(!APP.playThinking, true));
+  }
+
+  // Slide-over Generation Settings drawer
+  $("btn-open-play-settings")?.addEventListener("click", openPlaySettingsDrawer);
+  $("btn-close-play-settings")?.addEventListener("click", closePlaySettingsDrawer);
+  $("play-settings-backdrop")?.addEventListener("click", closePlaySettingsDrawer);
+
+  // System prompt popover toggle
+  $("btn-toggle-sys")?.addEventListener("click", () => {
+    $("play-sys-panel")?.classList.toggle("hidden");
+    updateSysIndicator();
+    if (!$("play-sys-panel")?.classList.contains("hidden")) {
+      $("play-sys-input")?.focus();
+    }
   });
+  $("btn-close-sys")?.addEventListener("click", () => {
+    $("play-sys-panel")?.classList.add("hidden");
+    updateSysIndicator();
+  });
+  $("play-sys-input")?.addEventListener("input", updateSysIndicator);
 
   // Sampler preset chips
   document.querySelectorAll("#play-sampler-presets .chip").forEach((b) => {
@@ -1737,10 +1799,15 @@ function initPlayInterface() {
 
   // Wire preview drawer
   $("btn-play-wire")?.addEventListener("click", () => {
-    $("play-wire-box")?.classList.toggle("hidden");
+    const box = $("play-wire-box");
+    const open = box?.classList.toggle("hidden") === false;
+    $("btn-play-wire")?.classList.toggle("active", open);
     refreshWirePreview();
   });
-  $("btn-close-wire")?.addEventListener("click", () => $("play-wire-box")?.classList.add("hidden"));
+  $("btn-close-wire")?.addEventListener("click", () => {
+    $("play-wire-box")?.classList.add("hidden");
+    $("btn-play-wire")?.classList.remove("active");
+  });
   $("btn-copy-wire")?.addEventListener("click", async () => {
     try {
       await navigator.clipboard.writeText($("play-wire-pre").textContent || "");
@@ -1750,7 +1817,7 @@ function initPlayInterface() {
     }
   });
 
-  // Cross-tab handoffs (Complete & Chat -> Token X-Ray / Attention)
+  // Cross-tab handoffs (Chat / Raw -> Token X-Ray / Attention)
   $("btn-play-to-xray")?.addEventListener("click", () => {
     if (APP.playMode === "chat") {
       const wire = formatChatWireText(null, APP.chatMessages.length > 0 && APP.chatMessages[APP.chatMessages.length - 1].role === "user");
@@ -1830,7 +1897,6 @@ function initPlayInterface() {
   });
 
   // Chat controls & composer
-  $("play-sys-input")?.addEventListener("input", updateSysPreview);
   $("btn-chat-send")?.addEventListener("click", () => sendChatMessage());
   $("btn-chat-stop")?.addEventListener("click", stopPlayComplete);
   $("btn-chat-regen")?.addEventListener("click", regenerateLastChatTurn);
@@ -1839,15 +1905,16 @@ function initPlayInterface() {
     APP.chatMessages = [];
     APP.chatEditingIdx = null;
     APP.chatLastWire = "";
-    $("play-chat-meta").textContent = "";
+    $("play-chat-meta").textContent = "Enter to send · Shift+Enter for new line";
     updatePlayCtxPill(null, APP.status?.model?.context_size);
     renderChatThread();
     refreshWirePreview();
+    $("play-chat-input")?.focus();
   });
   const chatInp = $("play-chat-input");
   chatInp?.addEventListener("input", () => {
     chatInp.style.height = "auto";
-    chatInp.style.height = `${Math.min(180, Math.max(44, chatInp.scrollHeight))}px`;
+    chatInp.style.height = `${Math.min(180, Math.max(28, chatInp.scrollHeight))}px`;
   });
   chatInp?.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
@@ -3752,6 +3819,7 @@ async function init() {
     if (e.key === "Escape") {
       closeTokenSheet();
       closeWeightsDrawer();
+      closePlaySettingsDrawer();
       setTopbarDrawer(false);
     }
   });
@@ -3842,7 +3910,6 @@ async function init() {
     }
   }, 20000);
   if (isPhoneViewport()) {
-    $("play-settings-details")?.removeAttribute("open");
     $("sampler-details")?.removeAttribute("open");
     $("saved-box")?.removeAttribute("open");
   }
@@ -3851,7 +3918,6 @@ async function init() {
     if (!isMobileViewport()) closeTokenSheet();
     if (!isPhoneViewport()) {
       setTopbarDrawer(false);
-      $("play-settings-details")?.setAttribute("open", "");
       $("sampler-details")?.setAttribute("open", "");
     }
     const nowNarrow = window.innerWidth <= 640;
@@ -4003,7 +4069,7 @@ async function init() {
         b.onclick = () => {
           const pr = catalog.chat_system_presets[parseInt(b.dataset.spi, 10)];
           $("play-sys-input").value = pr.system || "";
-          updateSysPreview();
+          updateSysIndicator();
         };
       });
     }
