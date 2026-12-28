@@ -17,7 +17,9 @@ scores; and `scripts/` holds shard-building and Trackio sync CLIs.
 - `papote/model.py` – canonical `Transformer`, `TransformerBlock`, `SelfAttention`
   (Qwen input gate, Santa `feat64` sigmoid posterior gate, K-only L2 key
   normalization `k_norm` with `scale=1.0`, `zero_q_init`, optional GQA and
-  asymmetric `v_head_size`), `Canon`, `Rotary` (with ABF `extend_context`),
+  asymmetric `v_head_size`), `Canon` (with incremental conv state), `KVCache`
+  (centralized pre-allocated KV + Canon cache with unpadded & left-padded batch
+  support and `last_only` unembed), `Rotary` (with ABF `extend_context`),
   `dense_residual`, and unified `load_checkpoint` (supports both `.pth` and
   compact `_bf16.pt` snapshots with legacy `k_norm=False` compatibility).
 - `papote/bpe.py` – HuggingFace `tokenizers`-backed BPE wrapper (`BPE`) with
@@ -32,13 +34,20 @@ scores; and `scripts/` holds shard-building and Trackio sync CLIs.
 - `papote/train.py`, `papote/swa.py`, `papote/select_subset.py` – canonical WSD +
   Muon/AdamW trainer (atomic checkpoints, exact shard-cursor resume, Flash/cuDNN
   SDPA guards, locked multi-source `eval*.pt` logging, SWA decay warmup,
-  replay-safe `h2e-bpb v2`, `--save-bf16` / `--end-swa`), checkpoint averaging
-  (`v_only` / `weights_only`), and offline file-level BPB subset selection.
+  `--z-loss`, replay-safe `h2e-bpb v2`, `--save-bf16` with FP32 `inv_freq` /
+  `--end-swa`), checkpoint averaging (`v_only` / `weights_only`, `.pth` & BF16
+  `state_dict`), and offline file-level BPB subset selection.
+- `papote/naming.py`, `papote/grow.py`, `papote/pipeline.py`, `papote/posttrain.py`,
+  `papote/chatml.py` – canonical `<arch>-L<layers>-d<width>-v<gen>-<tokens>toks-<stage>`
+  naming & `generated/models/` symlink registry, Orthogonal-Dual width growth and
+  $W_q$-rescaled `k_norm=True` surgery, end-to-end `WS -> SWA -> WSD -> eval/probe -> post`
+  pipeline planner/runner & task-vector `soup` merge, and ChatML + `--think`
+  (`thought_weight=1.0`) SFT / `<|ETX|>`-safe DPO post-training.
 - `papote/sampler.py`, `papote/inspector.py`, `papote/server.py`, `papote/chat.py`,
   `papote/interactive.py` – sampling helpers, Model Inspector tracing/web workbench
   (`papote/templates/inspector.html`, `papote/static/inspector.{css,js}`), and CLI REPLs.
 - `model_specs/fim.py` – canonical `fim-*` and `santa-*` (`santa-mini` through
-  `santa-m-wide`) architecture definitions.
+  `santa-l-wide`) architecture definitions.
 - `scripts/build_fr_shard.py`, `scripts/sync_trackio.py`
   – zero-leakage `uint16` shard builder and idempotent Trackio uploader.
 
@@ -95,3 +104,15 @@ When submitting pull requests:
   PNG plots and exported PDF pages with `read_file` before presenting them.
   Never print or echo credentials from `../century-RL/.env`, and never create
   git commits unless explicitly requested.
+- **Canonical model & checkpoint naming:** Always refer to and name models,
+  checkpoints, plots, and logs using
+  `<arch>-L<layers>-d<width>-v<gen>-<tokens>toks-<stage>` (e.g.,
+  `santa-L8-d1024-v3-1.73Btoks-WS`), where `v<gen>` is strictly monotonic across
+  lineage branches and `<stage>` tracks the pipeline:
+  `WS` → `SWA` → `WSD` (decayed from `SWA`) → `chat` / `think` / experiment tag
+  (e.g., `soup`, `groupchat`, `quietstar`) / `post` (combined post-training recipe).
+- **Pure-2018 non-LLM-synthetic corpus ethos:** Never introduce LLM-generated
+  synthetic text into training data. Treat unfiltered French prose, fanfic, and
+  erotica as intentional project flavor rather than content to sanitize; keep
+  personal chat archives (MSN/Messenger) scrubbed of raw handles and private
+  identifiers in outputs.

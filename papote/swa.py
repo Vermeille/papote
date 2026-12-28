@@ -205,10 +205,12 @@ def average_checkpoints(
     acc: dict[str, torch.Tensor] | None = None
     last_ckpt: dict | None = None
     last_key_map: dict[str, str] | None = None
+    last_sd_key = "model"
 
     for idx, (path, w) in enumerate(zip(ckpt_paths, weights)):
         ck = torch.load(path, map_location="cpu", weights_only=False)
-        raw_sd = ck["model"]
+        sd_key = "model" if "model" in ck else "state_dict"
+        raw_sd = ck[sd_key]
         norm_sd = {_normalize_key(k): v for k, v in raw_sd.items()}
 
         if acc is None:
@@ -231,6 +233,7 @@ def average_checkpoints(
 
         if idx == len(ckpt_paths) - 1:
             last_ckpt = ck
+            last_sd_key = sd_key
             last_key_map = {_normalize_key(k): k for k in raw_sd.keys()}
         else:
             del ck
@@ -239,9 +242,12 @@ def average_checkpoints(
 
     averaged_sd = {}
     for nk, orig_key in last_key_map.items():
-        ref = last_ckpt["model"][orig_key]
+        ref = last_ckpt[last_sd_key][orig_key]
         if acc[nk].is_floating_point():
-            averaged_sd[orig_key] = acc[nk].to(ref.dtype)
+            if nk.endswith(".inv_freq"):
+                averaged_sd[orig_key] = acc[nk].float()
+            else:
+                averaged_sd[orig_key] = acc[nk].to(ref.dtype)
         else:
             averaged_sd[orig_key] = acc[nk]
     del acc
@@ -252,17 +258,26 @@ def average_checkpoints(
 
     if mode == "weights_only":
         out_ckpt = {
-            "model": averaged_sd,
+            last_sd_key: averaged_sd,
             "swa_sources": [str(p) for p in ckpt_paths],
             "swa_weights": weights,
             "swa_mode": mode,
         }
-        for meta_key in ("bpe", "model_type", "experiment"):
+        for meta_key in (
+            "bpe",
+            "model_type",
+            "experiment",
+            "model_spec",
+            "cfg",
+            "k_norm",
+            "vocab_size",
+            "context_size",
+        ):
             if meta_key in last_ckpt:
                 out_ckpt[meta_key] = last_ckpt[meta_key]
     else:
         out_ckpt = last_ckpt
-        out_ckpt["model"] = averaged_sd
+        out_ckpt[last_sd_key] = averaged_sd
         out_ckpt["swa_sources"] = [str(p) for p in ckpt_paths]
         out_ckpt["swa_weights"] = weights
         out_ckpt["swa_mode"] = mode

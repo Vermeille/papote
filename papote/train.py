@@ -131,7 +131,11 @@ class EndSWACallback:
         if self.acc is None or self.count == 0:
             return None
         return {
-            k: ((v / self.count).to(torch.bfloat16) if v.is_floating_point() else v)
+            k: (
+                (v / self.count).float()
+                if (v.is_floating_point() and k.endswith(".inv_freq"))
+                else ((v / self.count).to(torch.bfloat16) if v.is_floating_point() else v)
+            )
             for k, v in self.acc.items()
         }
 
@@ -145,19 +149,37 @@ def save_bf16_snapshot(
     state_dict: dict[str, torch.Tensor] | None = None,
     extra: dict | None = None,
 ):
-    """Save a compact BF16 inference/eval snapshot loadable by ``papote.model.load_checkpoint``."""
-    sd = (
-        state_dict
-        if state_dict is not None
-        else {
-            k: (v.detach().cpu().to(torch.bfloat16) if v.is_floating_point() else v.detach().cpu())
+    """Save a compact BF16 inference/eval snapshot loadable by ``papote.model.load_checkpoint``.
+
+    Always preserves ``*.inv_freq`` RoPE buffers in ``float32`` so long-context ABF
+    frequencies (e.g. ``rope_base=20000``) reload without BF16 quantization drift.
+    """
+    if state_dict is not None:
+        sd = {
+            k: (
+                v.detach().cpu().float()
+                if (v.is_floating_point() and k.endswith(".inv_freq"))
+                else v.detach().cpu()
+            )
+            for k, v in state_dict.items()
+        }
+    else:
+        sd = {
+            k: (
+                v.detach().cpu().float()
+                if (v.is_floating_point() and k.endswith(".inv_freq"))
+                else (v.detach().cpu().to(torch.bfloat16) if v.is_floating_point() else v.detach().cpu())
+            )
             for k, v in basem.state_dict().items()
         }
-    )
     models = list_models()
     cfg = dict(models[model_size]) if model_size in models else None
-    if cfg is not None and hasattr(basem, "k_norm"):
-        cfg["k_norm"] = bool(basem.k_norm)
+    if cfg is not None:
+        if hasattr(basem, "k_norm"):
+            cfg["k_norm"] = bool(basem.k_norm)
+        blocks = getattr(basem, "transformer_blocks", None)
+        if blocks and getattr(blocks[0].sa, "rotary", None) is not None:
+            cfg["rope_base"] = float(blocks[0].sa.rotary.base)
     payload = {
         "model_spec": model_size,
         "cfg": cfg,

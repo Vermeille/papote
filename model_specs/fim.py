@@ -138,4 +138,12 @@ def list_models():
             "mlp_dim": 1984,
             **_SANTA_BASE,
         },
+        "santa-l-wide": {
+            "hidden_size": 1024,
+            "num_heads": 16,
+            "head_size": 64,
+            "num_layers": 8,
+            "mlp_dim": 2624,
+            **_SANTA_BASE,
+        },
     }
