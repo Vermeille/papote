@@ -259,11 +259,11 @@
               <label><span>Top-P (nucleus)</span><strong id="pl-val-topp">0.90</strong></label>
               <input id="pl-topp" type="range" min="0.10" max="1.00" step="0.01" value="0.90" />
 
-              <label><span>Top-K <small>(0 = off)</small></span><strong id="pl-val-topk">50</strong></label>
-              <input id="pl-topk" type="range" min="0" max="200" step="1" value="50" />
+              <label><span>Top-K <small>(0 = off)</small></span><strong id="pl-val-topk">0</strong></label>
+              <input id="pl-topk" type="range" min="0" max="200" step="1" value="0" />
 
-              <label><span>Repeat Penalty</span><strong id="pl-val-rep">1.06</strong></label>
-              <input id="pl-rep" type="range" min="1.00" max="1.40" step="0.02" value="1.06" />
+              <label><span>Repeat Penalty <small>(1.00 = off)</small></span><strong id="pl-val-rep">1.00</strong></label>
+              <input id="pl-rep" type="range" min="1.00" max="1.40" step="0.02" value="1.00" />
 
               <label><span>Repeat Window</span><strong id="pl-val-repwin">48</strong></label>
               <input id="pl-repwin" type="range" min="16" max="256" step="8" value="48" />
@@ -358,7 +358,7 @@
           <details id="sampler-details" class="sampler-details" open>
             <summary class="sampler-summary">
               <span>Sampler Settings</span>
-              <span id="sampler-summary-pills" class="sampler-summary-pills">T=0.80 · p=0.92 · k=50 · 180t</span>
+              <span id="sampler-summary-pills" class="sampler-summary-pills">T=0.80 · p=0.92 · 180t</span>
             </summary>
 
             <div class="slider-group">
@@ -371,10 +371,10 @@
               <label><span>Top-P (nucleus)</span><strong id="val-topp">0.92</strong></label>
               <input id="sl-topp" type="range" min="0.10" max="1.00" step="0.01" value="0.92" />
 
-              <label><span>Top-K <small>(0 = off)</small></span><strong id="val-topk">50</strong></label>
-              <input id="sl-topk" type="range" min="0" max="200" step="1" value="50" />
+              <label><span>Top-K <small>(0 = off)</small></span><strong id="val-topk">0</strong></label>
+              <input id="sl-topk" type="range" min="0" max="200" step="1" value="0" />
 
-              <label><span>Repeat Penalty</span><strong id="val-rep">1.00</strong></label>
+              <label><span>Repeat Penalty <small>(1.00 = off)</small></span><strong id="val-rep">1.00</strong></label>
               <input id="sl-rep" type="range" min="1.00" max="1.40" step="0.02" value="1.00" />
 
               <label><span>Prompt CFG <small>(1.0 = off)</small></span><strong id="val-cfg">1.0</strong></label>

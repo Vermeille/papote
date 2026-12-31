@@ -87,9 +87,9 @@ function updateSamplerSummary() {
   if (!el) return;
   const t = parseFloat($("sl-temp").value).toFixed(2);
   const p = parseFloat($("sl-topp").value).toFixed(2);
-  const k = $("sl-topk").value;
+  const k = parseInt($("sl-topk").value, 10);
   const m = $("sl-maxtok").value;
-  el.textContent = `T=${t} · p=${p} · k=${k} · ${m}t`;
+  el.textContent = k > 0 ? `T=${t} · p=${p} · k=${k} · ${m}t` : `T=${t} · p=${p} · ${m}t`;
 }
 
 function esc(s) {
@@ -926,10 +926,10 @@ async function loadCheckpointUI() {
 // =========================================================================
 
 const PLAY_SAMPLER_PRESETS = {
-  balanced: { temp: 0.75, topp: 0.90, topk: 50, rep: 1.06 },
-  creative: { temp: 0.95, topp: 0.94, topk: 80, rep: 1.08 },
-  focused:  { temp: 0.45, topp: 0.85, topk: 30, rep: 1.04 },
-  greedy:   { temp: 0.00, topp: 1.00, topk: 0,  rep: 1.00 },
+  balanced: { temp: 0.75, topp: 0.90, topk: 0, rep: 1.00 },
+  creative: { temp: 0.95, topp: 0.95, topk: 0, rep: 1.00 },
+  focused:  { temp: 0.45, topp: 0.85, topk: 0, rep: 1.00 },
+  greedy:   { temp: 0.00, topp: 1.00, topk: 0, rep: 1.00 },
 };
 
 function openPlaySettingsDrawer() {

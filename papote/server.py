@@ -1249,10 +1249,10 @@ def _handle_complete_stream(forced_mode: str | None = None):
     max_thought_tokens = max(1, min(512, int(data.get("max_thought_tokens", 128))))
     temperature = max(0.0, min(3.0, float(data.get("temperature", 0.75 if mode == "raw" else 0.72))))
     top_p = max(0.01, min(1.0, float(data.get("top_p", 0.90))))
-    top_k = max(0, min(16384, int(data.get("top_k", 50))))
+    top_k = max(0, min(16384, int(data.get("top_k", 0))))
     typical_raw = data.get("typical_p")
     typical_p = float(typical_raw) if typical_raw not in (None, "", 0, "0", 1, "1") else None
-    repeat_penalty = max(1.0, min(2.5, float(data.get("repeat_penalty", 1.06 if mode == "raw" else 1.08))))
+    repeat_penalty = max(1.0, min(2.5, float(data.get("repeat_penalty", 1.0))))
     repeat_window = max(1, min(512, int(data.get("repeat_window", 48))))
     cfg = max(0.0, min(10.0, float(data.get("cfg", 1.0))))
     seed_raw = data.get("seed")
@@ -1374,7 +1374,7 @@ def api_generate_stream():
     max_new_tokens = max(1, min(1024, int(data.get("max_new_tokens", 160))))
     temperature = max(0.0, min(3.0, float(data.get("temperature", 0.80))))
     top_p = max(0.01, min(1.0, float(data.get("top_p", 0.92))))
-    top_k = max(0, min(16384, int(data.get("top_k", 50))))
+    top_k = max(0, min(16384, int(data.get("top_k", 0))))
     typical_raw = data.get("typical_p")
     typical_p = float(typical_raw) if typical_raw not in (None, "", 0, "0", 1, "1") else None
     repeat_penalty = max(1.0, min(2.5, float(data.get("repeat_penalty", 1.0))))
