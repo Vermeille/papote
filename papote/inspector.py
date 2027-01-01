@@ -148,6 +148,14 @@ CHAT_SYSTEM_PRESETS: list[dict[str, str]] = [
         "label": "Assistant · Français",
         "system": "Tu es un interlocuteur francophone attentif, clair et naturel. Tu réponds en français.",
     },
+    {
+        "label": "Chambre · Nuit d'été",
+        "system": "Il fait chaud dans la chambre plongée dans la pénombre. Clara se rapproche lentement de lui sur le lit, le souffle court, un sourire provocant aux lèvres alors qu'elle attend qu'il prenne l'initiative.",
+    },
+    {
+        "label": "Hôtel · Fin de soirée",
+        "system": "La porte de la chambre d'hôtel vient de se refermer derrière eux. Encore essoufflée par leur baiser dans le couloir, elle glisse lentement sa main sous sa chemise.",
+    },
 ]
 
 CHAT_STARTERS: list[dict[str, str]] = [
@@ -166,6 +174,16 @@ CHAT_STARTERS: list[dict[str, str]] = [
     {
         "label": "Trois heures avant le train",
         "prompt": "Si on avait trois heures devant nous avant le départ du train, tu voudrais aller où ?",
+    },
+    {
+        "label": "Chambre · Nuit d'été",
+        "system": "Il fait chaud dans la chambre plongée dans la pénombre. Clara se rapproche lentement de lui sur le lit, le souffle court, un sourire provocant aux lèvres alors qu'elle attend qu'il prenne l'initiative.",
+        "prompt": "J'attendais ce moment toute la soirée... approche-toi un peu.",
+    },
+    {
+        "label": "Hôtel · Fin de soirée",
+        "system": "La porte de la chambre d'hôtel vient de se refermer derrière eux. Encore essoufflée par leur baiser dans le couloir, elle glisse lentement sa main sous sa chemise.",
+        "prompt": "Ferme la porte à clé et dis-moi ce que tu as vraiment envie de faire ce soir.",
     },
 ]
 

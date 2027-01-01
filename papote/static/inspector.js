@@ -1365,7 +1365,13 @@ function renderChatThread() {
     thread.querySelectorAll(".starter-btn").forEach((b) => {
       b.onclick = () => {
         const s = starters[parseInt(b.dataset.si, 10)];
-        if (s) sendChatMessage(s.prompt);
+        if (!s) return;
+        const sysEl = $("play-sys-input");
+        if (s.system && sysEl && !sysEl.value.trim()) {
+          sysEl.value = s.system;
+          updateSysIndicator();
+        }
+        sendChatMessage(s.prompt);
       };
     });
     $("btn-chat-regen")?.classList.add("hidden");
